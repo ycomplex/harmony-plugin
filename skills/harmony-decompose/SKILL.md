@@ -62,7 +62,11 @@ mcp__harmony__manage_acceptance_criteria({ task_id, delete: ["<from_ac_id>"] })
 Then apply the deferred payload for real (`mcp__harmony__consume_pending_acceptance_event({ task_id })`
 — B-1029: swapped from the commit-only `consume_acceptance_event`, since the same accepted event's
 payload can also carry `gate_slot`/`knowledge_entry_content` items this manual self-heal never
-materializes on its own).
+materializes on its own). Never hand-advance with `advance_workflow` instead: since B-1526 it refuses
+with "Task has a pending acceptance event <id> …"; the path is `consume_pending_acceptance_event` (or
+`consume_acceptance_event`). On a database without the B-1526 migration, a ticket already moved into
+the event's target state by hand still makes consume raise "no transition from … via … (event …)", and
+the operator's repair is then the only way out.
 
 Query `engineering` (how this codebase structures multi-surface work) and `product` (feature
 boundaries). Apply the manageability rule: split until each child is a clean, independently-shippable
