@@ -1006,10 +1006,12 @@ case "$MODE" in
     # src/cli/commands/leg-cost.ts), and this call is additionally `|| true`-guarded so not even a
     # missing node/dist can trip `set -e`. Skipped entirely outside a conducted run (no
     # HARMONY_CONDUCTION_ID — a manual/dogfood container), where there is no conduction for the row
-    # to belong to and therefore nothing to record. $1 = the capture file.
+    # to belong to and therefore nothing to record. $1 = the capture file. $3 (B-1528) = the ISO-8601
+    # UTC start of an invocation launched with --resume: passed as `--resumed --started-at`, so the
+    # recorder reads the context the resumed session entered with. Empty for every other invocation.
     _b916_record_invocation() {
       if [ -n "${HARMONY_CONDUCTION_ID:-}" ]; then
-        local model_args=() duration_args=() usage_args=() error_args=() invocation_id="${LEG_KEY}:${INVOCATION_INDEX}" f invocation_exit="${2:-0}" ack_file
+        local model_args=() duration_args=() usage_args=() error_args=() context_args=() invocation_id="${LEG_KEY}:${INVOCATION_INDEX}" f invocation_exit="${2:-0}" ack_file
         ack_file="$(mktemp)"
         if [ -n "$CURRENT_MODEL" ]; then
           model_args=(--model "$CURRENT_MODEL")
@@ -1031,10 +1033,13 @@ case "$MODE" in
           [ "$invocation_exit" -eq 0 ] || error_args=(--is-error)
           _b1353_save_pending
         fi
+        if [ -n "${3:-}" ]; then
+          context_args=(--resumed --started-at "$3")
+        fi
         node "$PLUGIN_DIR/dist/bin/harmony.js" leg-cost record \
           --file "$1" --gate "$LEG_GATE" --leg-key "$LEG_KEY" \
           --invocation-index "$INVOCATION_INDEX" --invocation-id "$invocation_id" \
-          ${model_args[@]+"${model_args[@]}"} ${duration_args[@]+"${duration_args[@]}"} ${usage_args[@]+"${usage_args[@]}"} ${error_args[@]+"${error_args[@]}"} --ack-file "$ack_file" >/dev/null 2>&1 || true
+          ${model_args[@]+"${model_args[@]}"} ${duration_args[@]+"${duration_args[@]}"} ${usage_args[@]+"${usage_args[@]}"} ${error_args[@]+"${error_args[@]}"} ${context_args[@]+"${context_args[@]}"} --ack-file "$ack_file" >/dev/null 2>&1 || true
         if [ "$(cat "$ack_file" 2>/dev/null || true)" = "recorded" ]; then rm -f "$B1353_PENDING_FILE"; fi
         rm -f "$ack_file"
       fi
@@ -1131,6 +1136,8 @@ case "$MODE" in
         RESUME_STDERR_FILE="$(mktemp)"
         RESUME_STDOUT_FILE="$(mktemp)"
         _b1353_begin_request_slice "$RESUME_SESSION_ID"
+        # B-1528: the resumed invocation's start, so its recorder can read the context it entered with.
+        B1528_RESUME_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ 2>/dev/null || true)"
         set +e
         _b772_run "${AGENT_ARGV[@]}" >"$RESUME_STDOUT_FILE" 2>"$RESUME_STDERR_FILE"
         RESUME_EXIT=$?
@@ -1147,7 +1154,7 @@ case "$MODE" in
         _b720_record_output "$RESUME_STDOUT_FILE" "$RESUME_STDERR_FILE"
         rm -f "$RESUME_STDERR_FILE"
         _b1148_record_thread "$RESUME_STDOUT_FILE"
-        _b916_record_invocation "$RESUME_STDOUT_FILE" "$RESUME_EXIT"
+        _b916_record_invocation "$RESUME_STDOUT_FILE" "$RESUME_EXIT" "$B1528_RESUME_STARTED_AT"
         # B-1167: a stopped resume attempt is not a failed attach — no cold fallback, no further iteration.
         if _b1167_stop_requested "$RESUME_EXIT"; then
           LEG_EXIT="$(_b1167_stop_exit_code "$RESUME_EXIT")"

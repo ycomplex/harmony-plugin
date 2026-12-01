@@ -1,13 +1,22 @@
-// B-1527: measure a prior Claude Code session's context, in TOKENS, from its JSONL transcript.
+// B-1527 / B-1528: measure a Claude Code session's context, in TOKENS, from its JSONL transcript.
+// This is the ONE session-context reader; it offers two reads over the same per-line rules.
 //
-// Used by `harmony session resume-guard` (src/cli/commands/session.ts) before either resume path
-// (provision.sh's same-conduction discovery, entrypoint.sh's cross-conduction one) passes --resume:
-// a session whose last main-conversation turn carried more context than the run's ceiling starts
-// fresh instead. Reusable (B-1528 reads the same measurement).
+//   - `measureSessionContext` (exit read, B-1527): the LAST qualifying main-conversation turn, read
+//     FROM THE END. Used by `harmony session resume-guard` (src/cli/commands/session.ts) before either
+//     resume path (provision.sh's same-conduction discovery, entrypoint.sh's cross-conduction one)
+//     passes --resume: a session whose last main turn carried more context than the run's ceiling
+//     starts fresh instead.
+//   - `measureSessionContextAtOrAfter` (entry read, B-1528): the FIRST qualifying main-conversation
+//     turn whose `timestamp` is at or after a given instant, read FORWARD. A compact_boundary is
+//     ignored here: entry is the first real turn.
 //
-// The file is read FROM THE END, in chunks, because a long session file can be very large (around
-// 100K lines). The scan stops at the first qualifying record, or at a byte bound (default 64 MiB),
-// past which the result is `unmeasured` ('scan-bound').
+// B-1528 (`harmony leg-cost record`) stores both beside each invocation's cost: exit = the exit
+// read's tokens ONLY when it is `measured` (`compacted` / `unmeasured` → null), and entry = the entry
+// read's tokens from the invocation's start, only for a resumed invocation (else null). Never 0.
+//
+// The exit read goes FROM THE END, in chunks, because a long session file can be very large (around
+// 100K lines); it stops at the first qualifying record. Both reads are bounded by bytes (default
+// 64 MiB), past which the result is `unmeasured` ('scan-bound').
 //
 // Record shapes (checked on a Claude Code 2.1.333 session file):
 //   - main turn: {type:'assistant', isSidechain:false|absent, timestamp, message:{model, usage:{
@@ -15,7 +24,7 @@
 //     context = input + cache_read + cache_creation.
 //   - synthetic turn: message.model '<synthetic>' with zero usage — skipped.
 //   - compaction: {type:'system', subtype:'compact_boundary', compactMetadata:{preTokens, postTokens}}
-//     — met before (scanning backward) any qualifying turn → `compacted`.
+//     — met before (scanning backward) any qualifying turn → `compacted` (exit read only).
 //   - every other type (attachment, api-request, user, queue-operation, ...) is ignored.
 //
 // NEVER throws: every failure is an `unmeasured` result with a reason.
@@ -43,10 +52,10 @@ function finiteNonNeg(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
 }
 
-/** Classify one line. `null` = not a qualifying record, keep scanning. */
-function classifyLine(line: string): LineVerdict {
-  // Cheap pre-filter: only assistant and system records can matter, and they outnumber nothing.
-  if (!line.includes('"assistant"') && !line.includes('compact_boundary')) return null;
+/** Parse one line into a record object, or null. `wantCompact` widens the cheap pre-filter. */
+function parseRecord(line: string, wantCompact: boolean): Record<string, unknown> | null {
+  // Cheap pre-filter: only assistant (and, for the exit read, system) records can matter.
+  if (!line.includes('"assistant"') && !(wantCompact && line.includes('compact_boundary'))) return null;
   let rec: unknown;
   try {
     rec = JSON.parse(line);
@@ -54,18 +63,27 @@ function classifyLine(line: string): LineVerdict {
     return null;
   }
   if (!rec || typeof rec !== 'object') return null;
-  const r = rec as Record<string, unknown>;
-  if (r.type === 'system' && r.subtype === 'compact_boundary') {
-    const meta = (r.compactMetadata && typeof r.compactMetadata === 'object'
-      ? r.compactMetadata
-      : {}) as Record<string, unknown>;
-    const out: SessionContextResult = { status: 'compacted' };
-    const pre = finiteNonNeg(meta.preTokens);
-    const post = finiteNonNeg(meta.postTokens);
-    if (pre !== undefined) out.preTokens = pre;
-    if (post !== undefined) out.postTokens = post;
-    return out;
-  }
+  return rec as Record<string, unknown>;
+}
+
+/** The compaction verdict of a compact_boundary record, else null. */
+function compactVerdict(r: Record<string, unknown>): SessionContextResult | null {
+  if (r.type !== 'system' || r.subtype !== 'compact_boundary') return null;
+  const meta = (r.compactMetadata && typeof r.compactMetadata === 'object'
+    ? r.compactMetadata
+    : {}) as Record<string, unknown>;
+  const out: SessionContextResult = { status: 'compacted' };
+  const pre = finiteNonNeg(meta.preTokens);
+  const post = finiteNonNeg(meta.postTokens);
+  if (pre !== undefined) out.preTokens = pre;
+  if (post !== undefined) out.postTokens = post;
+  return out;
+}
+
+/** The measured verdict of a QUALIFYING main-conversation turn, else null. The one set of
+ *  qualifying rules both reads share: an assistant record, not a sidechain, not `<synthetic>`, with
+ *  usage, and a non-zero context (a zero read is never reported as measured). */
+function turnVerdict(r: Record<string, unknown>): Extract<SessionContextResult, { status: 'measured' }> | null {
   if (r.type !== 'assistant') return null;
   if (r.isSidechain === true) return null;
   const msg = r.message;
@@ -81,9 +99,28 @@ function classifyLine(line: string): LineVerdict {
   if (input === undefined && cacheRead === undefined && cacheCreate === undefined) return null;
   const tokens = (input ?? 0) + (cacheRead ?? 0) + (cacheCreate ?? 0);
   if (tokens <= 0) return null; // a zero read is never reported as measured
-  const out: SessionContextResult = { status: 'measured', tokens };
+  const out: Extract<SessionContextResult, { status: 'measured' }> = { status: 'measured', tokens };
   if (typeof r.timestamp === 'string') out.timestamp = r.timestamp;
   return out;
+}
+
+/** Exit-read classifier: a qualifying turn or a compaction. `null` = keep scanning. */
+function classifyLine(line: string): LineVerdict {
+  const r = parseRecord(line, true);
+  if (!r) return null;
+  return compactVerdict(r) ?? turnVerdict(r);
+}
+
+/** Entry-read classifier: a qualifying turn whose timestamp is at or after `sinceMs`. A record with
+ *  a missing or unparseable timestamp is skipped; a compaction is ignored. */
+function classifyEntryLine(line: string, sinceMs: number): LineVerdict {
+  const r = parseRecord(line, false);
+  if (!r) return null;
+  const v = turnVerdict(r);
+  if (!v || v.timestamp === undefined) return null;
+  const at = Date.parse(v.timestamp);
+  if (!Number.isFinite(at) || at < sinceMs) return null;
+  return v;
 }
 
 export function measureSessionContext(
@@ -131,6 +168,70 @@ export function measureSessionContext(
     }
     const first = readLine(0, lineEnd);
     if (first) return first;
+    return { status: 'unmeasured', reason: 'no-qualifying-record' };
+  } catch (err) {
+    return { status: 'unmeasured', reason: `error (${(err as Error)?.message ?? 'unknown'})` };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/** B-1528 entry read: the FIRST qualifying main-conversation turn whose `timestamp` is at or after
+ *  `sinceIso`, read forward from the start of the file and bounded by `maxScanBytes` (past the bound
+ *  with nothing found → `unmeasured` 'scan-bound'). Same qualifying rules as the exit read; a
+ *  compact_boundary is ignored. Never `compacted`. NEVER throws. */
+export function measureSessionContextAtOrAfter(
+  path: string,
+  sinceIso: string,
+  opts: MeasureSessionContextOptions = {},
+): SessionContextResult {
+  const sinceMs = typeof sinceIso === 'string' ? Date.parse(sinceIso) : NaN;
+  if (!Number.isFinite(sinceMs)) return { status: 'unmeasured', reason: 'invalid-since' };
+  const maxScan = opts.maxScanBytes ?? DEFAULT_SESSION_SCAN_BYTES;
+  const chunkSize = Math.max(1, opts.chunkBytes ?? DEFAULT_CHUNK_BYTES);
+  let fd: number | undefined;
+  try {
+    try {
+      fd = openSync(path, 'r');
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      return { status: 'unmeasured', reason: code === 'ENOENT' ? 'missing-file' : `unreadable (${code ?? 'error'})` };
+    }
+    const size = fstatSync(fd).size;
+    if (size === 0) return { status: 'unmeasured', reason: 'empty-file' };
+
+    const check = (bytes: Buffer): LineVerdict => {
+      const line = bytes.toString('utf8').trim();
+      return line ? classifyEntryLine(line, sinceMs) : null;
+    };
+    let pos = 0;
+    let carry: Buffer = Buffer.alloc(0); // an incomplete line carried into the next chunk
+    while (pos < size) {
+      if (pos >= maxScan) return { status: 'unmeasured', reason: 'scan-bound' };
+      const len = Math.min(chunkSize, size - pos, maxScan - pos);
+      const buf = Buffer.alloc(len);
+      const n = readSync(fd, buf, 0, len, pos);
+      if (n <= 0) break;
+      pos += n;
+      const data = carry.length ? Buffer.concat([carry, buf.subarray(0, n)]) : buf.subarray(0, n);
+      let start = 0;
+      for (let nl = data.indexOf(0x0a, start); nl >= 0; nl = data.indexOf(0x0a, start)) {
+        const v = check(data.subarray(start, nl));
+        if (v) return v;
+        start = nl + 1;
+      }
+      carry = Buffer.from(data.subarray(start));
+    }
+    if (carry.length) {
+      const v = check(carry);
+      if (v) return v;
+    }
     return { status: 'unmeasured', reason: 'no-qualifying-record' };
   } catch (err) {
     return { status: 'unmeasured', reason: `error (${(err as Error)?.message ?? 'unknown'})` };
