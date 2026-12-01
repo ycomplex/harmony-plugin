@@ -128,12 +128,26 @@ brief. Compute the **kept-set** — the claim ids that still underwrite — and 
 (`[]` archives all; omitting the param skips the prune). Never let a dropped claim ride into
 promotion on a brief it no longer underwrites.
 
+## Concluding lowers the round's flag (B-854)
+
+Every `conclude_elicitation` outcome (converged, force-quit, abandoned) also **lowers the task's
+awaiting flag when, and only when, that flag still names this exchange's round** (reason
+`elicitation-round`, ref kind `elicitation` with this `exchange_id`). A flag raised for a brief or for
+another exchange is never touched. So a question answered in the terminal and concluded with no brief
+following (a `worker-question`, `inception-semantics`) no longer leaves the ticket claiming it needs
+the human. A gate that needs the human again raises the flag afresh: it composes its brief
+(`compose_brief`) or files a round. An `incident` exchange whose latest round no human has answered
+keeps its flag, whoever concludes it. A flag still left stuck on a closed question (one concluded by
+an older plugin) is cleared with `clear_answered_question_pause` (CLI `harmony pause clear-answered
+--task <ticket>`); it cannot clear any other kind of pause.
+
 ## Abandon re-entry
 
-`conclude_elicitation('abandoned')` writes ONLY the exchange row. For a brief-attached (`discuss`)
-exchange this deliberately leaves **the brief active with the task flag down** — the owning gate
-skill's existing "brief already active" path re-composes it in place on re-entry, re-setting the
-flag. Do not "helpfully" re-flag the task or resolve the brief at abandon time; re-entry owns that.
+`conclude_elicitation('abandoned')` writes the exchange row and never touches the attached brief.
+For a brief-attached (`discuss`) exchange this deliberately leaves **the brief active with the task
+flag down** — the owning gate skill's existing "brief already active" path re-composes it in place
+on re-entry, re-setting the flag. Do not "helpfully" re-flag the task or resolve the brief at abandon
+time; re-entry owns that.
 Distinguish the two abandons: **system-abandon** (session death — the flag stays down and gate
 re-entry re-surfaces the brief later) vs a **human cancel** (§The discuss trigger — the cancel is
 immediate and mechanical: the ball-restore puts the untouched brief straight back in front of the
@@ -166,8 +180,9 @@ accept/defer/resolve the brief (web or terminal) — offer the two escapes inste
   `conclude_elicitation('force-quit')`, then **redraft with what you have**; force-quit claims stay
   quarantined.
 - **Cancel** — "never mind — keep the brief as it was": a human-initiated `conclude('abandoned')`.
-  Mechanical on the web; in the terminal it is `conclude_elicitation('abandoned')` + the mechanical
-  ball-restore (re-set the task's awaiting flag with the brief's own reason). It **restores the
+  Mechanical on the web; in the terminal it is `conclude_elicitation('abandoned')` (which lowers the
+  round's flag) + the mechanical ball-restore (re-set the task's awaiting flag with the brief's own
+  reason). It **restores the
   untouched brief** — NO redraft, NO claims, no iteration bump.
 
 **Conclude → re-compose once.** On convergence, re-compose the brief **once** (the in-place iterate:
