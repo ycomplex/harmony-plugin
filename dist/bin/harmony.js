@@ -45711,6 +45711,11 @@ function deriveToState(fromState, activity, transitions) {
   }
   return row.to_state;
 }
+function isPendingAcceptanceExempt(activity) {
+  return activity.startsWith("revising-") || activity in UNIVERSAL || activity === "researching" || activity === "unparking";
+}
+var PENDING_ACCEPTANCE_REFUSAL_PREFIX = "Task has a pending acceptance event";
+var PENDING_ACCEPTANCE_REMEDY = "apply it with consume_acceptance_event (or consume_pending_acceptance_event); advance_workflow cannot move a ticket past an unconsumed acceptance.";
 async function advanceWorkflow(client, projectId, args) {
   const id = await resolveTaskId(client, projectId, args.task_id);
   const { data: task, error: e1 } = await client.from("tasks").select("workflow_state, stale, parked_from, pending_acceptance_event_id").eq("id", id).eq("project_id", projectId).single();
@@ -45721,6 +45726,19 @@ async function advanceWorkflow(client, projectId, args) {
     throw new Error(
       `Task is stale (tasks.stale=true) \u2014 cannot apply forward activity '${args.activity}'. Route through harmony-stale-patch (files a 'stale-patch-review' brief) or a 'revising-*' backflow first.`
     );
+  }
+  const pendingEventId = taskRow.pending_acceptance_event_id;
+  if (pendingEventId && args.activity !== "fast-forwarding" && !isPendingAcceptanceExempt(args.activity)) {
+    let detail = "";
+    try {
+      const { data: ev, error: evError } = await client.from("pending_acceptance_events").select("reason, pending_activity").eq("id", pendingEventId).maybeSingle();
+      if (!evError && ev) {
+        const row = ev;
+        detail = ` (reason ${row.reason}, activity ${row.pending_activity ?? "none"})`;
+      }
+    } catch {
+    }
+    throw new Error(`${PENDING_ACCEPTANCE_REFUSAL_PREFIX} ${pendingEventId}${detail} \u2014 ${PENDING_ACCEPTANCE_REMEDY}`);
   }
   const { data: transitions, error: e2 } = await client.from("workflow_transitions").select("from_state, activity, to_state");
   if (e2) throw e2;

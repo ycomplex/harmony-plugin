@@ -46973,9 +46973,14 @@ function deriveToState(fromState, activity, transitions) {
   }
   return row.to_state;
 }
+function isPendingAcceptanceExempt(activity) {
+  return activity.startsWith("revising-") || activity in UNIVERSAL || activity === "researching" || activity === "unparking";
+}
+var PENDING_ACCEPTANCE_REFUSAL_PREFIX = "Task has a pending acceptance event";
+var PENDING_ACCEPTANCE_REMEDY = "apply it with consume_acceptance_event (or consume_pending_acceptance_event); advance_workflow cannot move a ticket past an unconsumed acceptance.";
 var advanceWorkflowTool = {
   name: "advance_workflow",
-  description: `Advance an opinionated-mode task along the config-led state machine for an AGENT/SYSTEM transition that has no human brief \u2014 e.g. building (Planned->Built) once tests pass, or a revising-* backflow. Derives the target state from the workflow_transitions table; the DB guard validates the edge. For HUMAN-gated transitions use compose_brief + resolve_brief instead. parking/cancelling are accepted; researching records the activity without changing state. B-964: unparking revives a Parked ticket \u2014 target state is resume_to (if given), else the task's own parked_from, else 'Proposed'; writes workflow_activity: NULL (mirrors the web's own "Resume" action). unparking is deliberately NOT exempt from the stale guard below.`,
+  description: `Advance an opinionated-mode task along the config-led state machine for an AGENT/SYSTEM transition that has no human brief \u2014 e.g. building (Planned->Built) once tests pass, or a revising-* backflow. Derives the target state from the workflow_transitions table; the DB guard validates the edge. For HUMAN-gated transitions use compose_brief + resolve_brief instead. parking/cancelling are accepted; researching records the activity without changing state. B-964: unparking revives a Parked ticket \u2014 target state is resume_to (if given), else the task's own parked_from, else 'Proposed'; writes workflow_activity: NULL (mirrors the web's own "Resume" action). unparking is deliberately NOT exempt from the stale guard below. B-1526: refuses any forward activity while the task has an unconsumed pending acceptance event (only revising-*, parking, cancelling, researching and unparking pass) \u2014 apply the event with consume_acceptance_event instead.`,
   inputSchema: {
     type: "object",
     properties: {
@@ -47002,6 +47007,19 @@ async function advanceWorkflow(client, projectId, args) {
     throw new Error(
       `Task is stale (tasks.stale=true) \u2014 cannot apply forward activity '${args.activity}'. Route through harmony-stale-patch (files a 'stale-patch-review' brief) or a 'revising-*' backflow first.`
     );
+  }
+  const pendingEventId = taskRow.pending_acceptance_event_id;
+  if (pendingEventId && args.activity !== "fast-forwarding" && !isPendingAcceptanceExempt(args.activity)) {
+    let detail = "";
+    try {
+      const { data: ev, error: evError } = await client.from("pending_acceptance_events").select("reason, pending_activity").eq("id", pendingEventId).maybeSingle();
+      if (!evError && ev) {
+        const row = ev;
+        detail = ` (reason ${row.reason}, activity ${row.pending_activity ?? "none"})`;
+      }
+    } catch {
+    }
+    throw new Error(`${PENDING_ACCEPTANCE_REFUSAL_PREFIX} ${pendingEventId}${detail} \u2014 ${PENDING_ACCEPTANCE_REMEDY}`);
   }
   const { data: transitions, error: e2 } = await client.from("workflow_transitions").select("from_state, activity, to_state");
   if (e2) throw e2;

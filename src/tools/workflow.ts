@@ -40,10 +40,31 @@ export function deriveToState(
   return row.to_state;
 }
 
+/**
+ * B-1526: activities advance_workflow still allows while a task carries an unconsumed
+ * pending acceptance event (tasks.pending_acceptance_event_id). Backflows and the off-ramps
+ * never move a ticket forward past the acceptance; researching never changes state; unparking
+ * restores a Parked ticket. 'fast-forwarding' is refused by its own older check (and message).
+ */
+export function isPendingAcceptanceExempt(activity: string): boolean {
+  return (
+    activity.startsWith('revising-') ||
+    activity in UNIVERSAL ||
+    activity === 'researching' ||
+    activity === 'unparking'
+  );
+}
+
+/** B-1526: the shared prefix of advance_workflow's pending-acceptance refusal. */
+export const PENDING_ACCEPTANCE_REFUSAL_PREFIX = 'Task has a pending acceptance event';
+
+const PENDING_ACCEPTANCE_REMEDY =
+  'apply it with consume_acceptance_event (or consume_pending_acceptance_event); advance_workflow cannot move a ticket past an unconsumed acceptance.';
+
 export const advanceWorkflowTool = {
   name: 'advance_workflow',
   description:
-    'Advance an opinionated-mode task along the config-led state machine for an AGENT/SYSTEM transition that has no human brief — e.g. building (Planned->Built) once tests pass, or a revising-* backflow. Derives the target state from the workflow_transitions table; the DB guard validates the edge. For HUMAN-gated transitions use compose_brief + resolve_brief instead. parking/cancelling are accepted; researching records the activity without changing state. B-964: unparking revives a Parked ticket — target state is resume_to (if given), else the task\'s own parked_from, else \'Proposed\'; writes workflow_activity: NULL (mirrors the web\'s own "Resume" action). unparking is deliberately NOT exempt from the stale guard below.',
+    'Advance an opinionated-mode task along the config-led state machine for an AGENT/SYSTEM transition that has no human brief — e.g. building (Planned->Built) once tests pass, or a revising-* backflow. Derives the target state from the workflow_transitions table; the DB guard validates the edge. For HUMAN-gated transitions use compose_brief + resolve_brief instead. parking/cancelling are accepted; researching records the activity without changing state. B-964: unparking revives a Parked ticket — target state is resume_to (if given), else the task\'s own parked_from, else \'Proposed\'; writes workflow_activity: NULL (mirrors the web\'s own "Resume" action). unparking is deliberately NOT exempt from the stale guard below. B-1526: refuses any forward activity while the task has an unconsumed pending acceptance event (only revising-*, parking, cancelling, researching and unparking pass) — apply the event with consume_acceptance_event instead.',
   inputSchema: {
     type: 'object' as const,
     properties: {
@@ -96,6 +117,30 @@ export async function advanceWorkflow(
       `Task is stale (tasks.stale=true) — cannot apply forward activity '${args.activity}'. ` +
       `Route through harmony-stale-patch (files a 'stale-patch-review' brief) or a 'revising-*' backflow first.`,
     );
+  }
+
+  // B-1526: a ticket carrying an unconsumed pending acceptance event must not be hand-advanced
+  // past it — the event's materialization (consume_acceptance_event) is the only forward path.
+  // 'fast-forwarding' keeps its own older check and message below. This guards only this tool:
+  // a raw SQL write of workflow_state is not covered (the database guard is unchanged). The
+  // companion web migration lets consume clear a ticket already sitting in the event's to_state.
+  const pendingEventId = taskRow.pending_acceptance_event_id;
+  if (pendingEventId && args.activity !== 'fast-forwarding' && !isPendingAcceptanceExempt(args.activity)) {
+    let detail = '';
+    try {
+      const { data: ev, error: evError } = await client
+        .from('pending_acceptance_events')
+        .select('reason, pending_activity')
+        .eq('id', pendingEventId)
+        .maybeSingle();
+      if (!evError && ev) {
+        const row = ev as { reason: string | null; pending_activity: string | null };
+        detail = ` (reason ${row.reason}, activity ${row.pending_activity ?? 'none'})`;
+      }
+    } catch {
+      // fall through to the id-only message
+    }
+    throw new Error(`${PENDING_ACCEPTANCE_REFUSAL_PREFIX} ${pendingEventId}${detail} — ${PENDING_ACCEPTANCE_REMEDY}`);
   }
 
   const { data: transitions, error: e2 } = await client
