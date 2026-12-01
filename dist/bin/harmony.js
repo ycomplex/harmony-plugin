@@ -47228,6 +47228,18 @@ function refuseWorkerOnIncident(exchange, operation2, detail) {
     `${operation2} refused: conduction worker '${conductionId}' cannot ${detail} on incident exchange ${exchange.id}. Only a human releases an incident, by answering its round ("resume" or "stop") on the web or in the seat. Make no further change and end your turn. Nothing was written.`
   );
 }
+var ELICITATION_ROUND_REASON = "elicitation-round";
+var ELICITATION_REF_KIND = "elicitation";
+function elicitationRoundRef(input) {
+  return {
+    kind: ELICITATION_REF_KIND,
+    exchange_id: input.exchange_id,
+    round: input.round,
+    gate: input.gate ?? null,
+    ...input.incident ? { incident: input.incident } : {},
+    ...input.extra ?? {}
+  };
+}
 function latestRoundAnswered(rounds) {
   if (!Array.isArray(rounds) || rounds.length === 0) return false;
   const last = rounds[rounds.length - 1];
@@ -47317,19 +47329,19 @@ async function fileElicitationRound(client, projectId, args, internal = {}) {
   if (error2) throw new Error(error2.message);
   const { error: taskErr } = await client.from("tasks").update({
     awaiting_human_input: true,
-    awaiting_human_reason: "elicitation-round",
+    awaiting_human_reason: ELICITATION_ROUND_REASON,
     // `gate` rides along (B-462) so surfaces can group/label the round by the lifecycle gate the
     // exchange serves without re-fetching the exchange (the Queue card's gate pill reads it).
     // B-1452: every round on an incident exchange carries the `incident` marker (a re-asked release
     // question included), so the watch and the queue keep surfacing it first.
-    awaiting_human_ref: {
-      kind: "elicitation",
+    // B-854: built by the shared builder conclude_elicitation's lowering filter keys on.
+    awaiting_human_ref: elicitationRoundRef({
       exchange_id: exchange.id,
       round: n,
-      gate: exchange.gate ?? null,
+      gate: exchange.gate,
       ...exchange.trigger === INCIDENT_TRIGGER ? { incident: INCIDENT_KIND_CREDENTIAL_EXPOSURE } : {},
-      ...internal.refExtra ?? {}
-    }
+      extra: internal.refExtra
+    })
   }).eq("id", exchange.task_id);
   if (taskErr) throw new Error(taskErr.message);
   const warnings = warnRound(round2.questions);
@@ -47399,7 +47411,19 @@ async function concludeElicitation(client, projectId, args) {
   }
   const { data, error: error2 } = await client.from("elicitation_exchanges").update({ status: args.outcome, answers_submitted_at: null, force_quit_requested_at: null, ...roundsUpdate }).eq("id", exchange.id).select(EXCHANGE_COLS).single();
   if (error2) throw new Error(error2.message);
+  const finalRounds = "rounds" in roundsUpdate ? roundsUpdate.rounds : exchange.rounds;
+  if (exchange.trigger !== INCIDENT_TRIGGER || latestRoundAnswered(finalRounds)) {
+    await lowerRoundFlag(client, exchange);
+  }
   return data;
+}
+async function lowerRoundFlag(client, exchange) {
+  const { error: error2 } = await client.from("tasks").update({ awaiting_human_input: false, awaiting_human_reason: null, awaiting_human_ref: null }).eq("id", exchange.task_id).eq("awaiting_human_reason", ELICITATION_ROUND_REASON).eq("awaiting_human_ref->>kind", ELICITATION_REF_KIND).eq("awaiting_human_ref->>exchange_id", exchange.id);
+  if (error2) {
+    throw new Error(
+      `exchange ${exchange.id} was concluded, but lowering the task's awaiting flag failed: ${error2.message}. The conclusion stands; clear the stale flag with clear_answered_question_pause (harmony pause clear-answered).`
+    );
+  }
 }
 async function fetchActiveExchange(client, taskId) {
   try {
@@ -81150,6 +81174,55 @@ function registerIncidentCommands(program3) {
   });
 }
 
+// src/tools/answered-question-pause.ts
+var REFUSALS = {
+  "exchange-still-active": "The question is still open \u2014 answer it instead.",
+  "reason-not-allow-listed": "Not available on this environment yet: it needs harmony-web's B-854 migration (production gets it at the next promote).",
+  "reason-mismatch": "This ticket is not waiting on a closed question.",
+  "not-awaiting": "This ticket is not waiting on a closed question.",
+  "active-brief-present": "An active brief owns this pause; resolve the brief."
+};
+function mapAckResult(taskId, data) {
+  const row = typeof data === "object" && data !== null ? data : {};
+  if (row.acked === true) {
+    return { task_id: taskId, cleared: true, message: "Cleared: the ticket no longer claims it is waiting on you." };
+  }
+  const reason = typeof row.reason === "string" ? row.reason : "unknown";
+  return {
+    task_id: taskId,
+    cleared: false,
+    reason,
+    message: REFUSALS[reason] ?? `Not cleared (${reason}).`
+  };
+}
+async function clearAnsweredQuestionPause(client, projectId, args) {
+  if (!args || !args.task_id) throw new Error("task_id is required");
+  const taskId = await resolveTaskId(client, projectId, args.task_id);
+  const { data, error: error2 } = await client.rpc("ack_awaiting_pause", {
+    task_id: taskId,
+    expected_reason: ELICITATION_ROUND_REASON
+  });
+  if (error2) throw new Error(`clear_answered_question_pause failed: ${error2.message}`);
+  return mapAckResult(taskId, data);
+}
+
+// src/cli/commands/pause.ts
+function formatClearAnswered(data) {
+  return data.cleared ? data.message : `Not cleared (${data.reason ?? "unknown"}): ${data.message}`;
+}
+function registerPauseCommands(program3) {
+  const pause = program3.command("pause").description(`A ticket's "waiting on you" pause (B-854)`);
+  pause.command("clear-answered").description(
+    `Clear a ticket's "waiting on you" flag when the question it names is already closed. It cannot clear any other kind of pause.`
+  ).requiredOption("--task <task>", "Task ID, number or visual ID").action(async (opts) => {
+    await runCommand(
+      program3.opts(),
+      (ctx) => clearAnsweredQuestionPause(ctx.client, ctx.projectId, { task_id: opts.task }),
+      formatClearAnswered
+    );
+  });
+}
+
 // src/cli/index.ts
 var require2 = createRequire(import.meta.url);
 var { version: version4 } = require2("../../.claude-plugin/plugin.json");
@@ -81160,6 +81233,7 @@ registerFigmaCommands(program2);
 registerTaskCommands(program2);
 registerWaitCommands(program2);
 registerIncidentCommands(program2);
+registerPauseCommands(program2);
 registerAwaitCommands(program2);
 registerDesignCommands(program2);
 registerQueryCommand(program2);

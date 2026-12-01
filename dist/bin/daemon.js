@@ -25618,6 +25618,18 @@ function refuseWorkerOnIncident(exchange, operation, detail) {
     `${operation} refused: conduction worker '${conductionId}' cannot ${detail} on incident exchange ${exchange.id}. Only a human releases an incident, by answering its round ("resume" or "stop") on the web or in the seat. Make no further change and end your turn. Nothing was written.`
   );
 }
+var ELICITATION_ROUND_REASON = "elicitation-round";
+var ELICITATION_REF_KIND = "elicitation";
+function elicitationRoundRef(input) {
+  return {
+    kind: ELICITATION_REF_KIND,
+    exchange_id: input.exchange_id,
+    round: input.round,
+    gate: input.gate ?? null,
+    ...input.incident ? { incident: input.incident } : {},
+    ...input.extra ?? {}
+  };
+}
 var VALID_TRIGGERS = Object.keys(TRIGGER_OWNERS);
 var CLARIFY_OWNED_TRIGGERS = VALID_TRIGGERS.filter((t) => TRIGGER_OWNERS[t] === "clarify");
 var isMissingPendingResolutionColumn = (msg) => !!msg && /pending_resolution/.test(msg) && /(does not exist|could not find|schema cache|column)/i.test(msg);
@@ -25701,19 +25713,19 @@ async function fileElicitationRound(client, projectId, args, internal = {}) {
   if (error) throw new Error(error.message);
   const { error: taskErr } = await client.from("tasks").update({
     awaiting_human_input: true,
-    awaiting_human_reason: "elicitation-round",
+    awaiting_human_reason: ELICITATION_ROUND_REASON,
     // `gate` rides along (B-462) so surfaces can group/label the round by the lifecycle gate the
     // exchange serves without re-fetching the exchange (the Queue card's gate pill reads it).
     // B-1452: every round on an incident exchange carries the `incident` marker (a re-asked release
     // question included), so the watch and the queue keep surfacing it first.
-    awaiting_human_ref: {
-      kind: "elicitation",
+    // B-854: built by the shared builder conclude_elicitation's lowering filter keys on.
+    awaiting_human_ref: elicitationRoundRef({
       exchange_id: exchange.id,
       round: n,
-      gate: exchange.gate ?? null,
+      gate: exchange.gate,
       ...exchange.trigger === INCIDENT_TRIGGER ? { incident: INCIDENT_KIND_CREDENTIAL_EXPOSURE } : {},
-      ...internal.refExtra ?? {}
-    }
+      extra: internal.refExtra
+    })
   }).eq("id", exchange.task_id);
   if (taskErr) throw new Error(taskErr.message);
   const warnings = warnRound(round.questions);

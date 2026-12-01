@@ -105,6 +105,7 @@ import {
 import { writeGateSlotTool, writeGateSlotToolHandler } from './gate-slots.js';
 import { recordTool, recordToolHandler } from './record-walk.js';
 import { raiseIncidentTool, raiseIncident } from './incident.js';
+import { clearAnsweredQuestionPauseTool, clearAnsweredQuestionPause } from './answered-question-pause.js';
 
 // B-692 Phase 2: the conduction record's shared-core accessors + canonical status axis. Deliberately
 // NOT registered as an MCP tool and NOT wired into src/cli/commands/ — the future conductor daemon
@@ -204,6 +205,8 @@ export function registerTools(disabledFeatures?: Record<string, boolean>) {
     submitElicitationAnswersTool,
     // B-1452 — a leg that exposed a credential raises an incident a human sees first.
     raiseIncidentTool,
+    // B-854 — the narrow clear for a stale flag left on a closed question (never any other pause).
+    clearAnsweredQuestionPauseTool,
     advanceWorkflowTool,
     referenceKnowledgeTool,
     listTicketKnowledgeTool,
@@ -528,6 +531,10 @@ export async function handleToolCall(
         break;
       case 'raise_incident':
         result = await raiseIncident(client, projectId, userId, args as any);
+        break;
+      case 'clear_answered_question_pause':
+        // Only task_id is forwarded: the expected reason is fixed inside the handler.
+        result = await clearAnsweredQuestionPause(client, projectId, { task_id: (args as any)?.task_id });
         break;
       case 'advance_workflow':
         result = await advanceWorkflow(client, projectId, args as any);

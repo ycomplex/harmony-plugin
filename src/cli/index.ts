@@ -47,6 +47,7 @@ import { registerConductionsCommands } from './commands/conductions.js';
 import { registerDesignCommands } from './commands/design.js';
 import { registerWatchCommands } from './commands/watch.js';
 import { registerIncidentCommands } from './commands/incident.js';
+import { registerPauseCommands } from './commands/pause.js';
 
 const program = new Command();
 
@@ -61,6 +62,7 @@ registerFigmaCommands(program);
 registerTaskCommands(program);
 registerWaitCommands(program);
 registerIncidentCommands(program);
+registerPauseCommands(program);
 registerAwaitCommands(program);
 registerDesignCommands(program);
 registerQueryCommand(program);

@@ -48449,6 +48449,18 @@ function refuseWorkerOnIncident(exchange, operation2, detail) {
     `${operation2} refused: conduction worker '${conductionId}' cannot ${detail} on incident exchange ${exchange.id}. Only a human releases an incident, by answering its round ("resume" or "stop") on the web or in the seat. Make no further change and end your turn. Nothing was written.`
   );
 }
+var ELICITATION_ROUND_REASON = "elicitation-round";
+var ELICITATION_REF_KIND = "elicitation";
+function elicitationRoundRef(input) {
+  return {
+    kind: ELICITATION_REF_KIND,
+    exchange_id: input.exchange_id,
+    round: input.round,
+    gate: input.gate ?? null,
+    ...input.incident ? { incident: input.incident } : {},
+    ...input.extra ?? {}
+  };
+}
 function latestRoundAnswered(rounds) {
   if (!Array.isArray(rounds) || rounds.length === 0) return false;
   const last = rounds[rounds.length - 1];
@@ -48552,19 +48564,19 @@ async function fileElicitationRound(client, projectId, args, internal = {}) {
   if (error2) throw new Error(error2.message);
   const { error: taskErr } = await client.from("tasks").update({
     awaiting_human_input: true,
-    awaiting_human_reason: "elicitation-round",
+    awaiting_human_reason: ELICITATION_ROUND_REASON,
     // `gate` rides along (B-462) so surfaces can group/label the round by the lifecycle gate the
     // exchange serves without re-fetching the exchange (the Queue card's gate pill reads it).
     // B-1452: every round on an incident exchange carries the `incident` marker (a re-asked release
     // question included), so the watch and the queue keep surfacing it first.
-    awaiting_human_ref: {
-      kind: "elicitation",
+    // B-854: built by the shared builder conclude_elicitation's lowering filter keys on.
+    awaiting_human_ref: elicitationRoundRef({
       exchange_id: exchange.id,
       round: n,
-      gate: exchange.gate ?? null,
+      gate: exchange.gate,
       ...exchange.trigger === INCIDENT_TRIGGER ? { incident: INCIDENT_KIND_CREDENTIAL_EXPOSURE } : {},
-      ...internal.refExtra ?? {}
-    }
+      extra: internal.refExtra
+    })
   }).eq("id", exchange.task_id);
   if (taskErr) throw new Error(taskErr.message);
   const warnings = warnRound(round.questions);
@@ -48654,11 +48666,23 @@ async function concludeElicitation(client, projectId, args) {
   }
   const { data, error: error2 } = await client.from("elicitation_exchanges").update({ status: args.outcome, answers_submitted_at: null, force_quit_requested_at: null, ...roundsUpdate }).eq("id", exchange.id).select(EXCHANGE_COLS).single();
   if (error2) throw new Error(error2.message);
+  const finalRounds = "rounds" in roundsUpdate ? roundsUpdate.rounds : exchange.rounds;
+  if (exchange.trigger !== INCIDENT_TRIGGER || latestRoundAnswered(finalRounds)) {
+    await lowerRoundFlag(client, exchange);
+  }
   return data;
+}
+async function lowerRoundFlag(client, exchange) {
+  const { error: error2 } = await client.from("tasks").update({ awaiting_human_input: false, awaiting_human_reason: null, awaiting_human_ref: null }).eq("id", exchange.task_id).eq("awaiting_human_reason", ELICITATION_ROUND_REASON).eq("awaiting_human_ref->>kind", ELICITATION_REF_KIND).eq("awaiting_human_ref->>exchange_id", exchange.id);
+  if (error2) {
+    throw new Error(
+      `exchange ${exchange.id} was concluded, but lowering the task's awaiting flag failed: ${error2.message}. The conclusion stands; clear the stale flag with clear_answered_question_pause (harmony pause clear-answered).`
+    );
+  }
 }
 var concludeElicitationTool = {
   name: "conclude_elicitation",
-  description: `Conclude an elicitation exchange: 'converged' (the agent can now confidently draft a brief that represents the user's intent), 'force-quit' (the human said "best efforts, proceed" \u2014 draft from what you have; mint any claims with provenance 'force-quit'), or 'abandoned'. Sets the exchange status and clears both consumable markers. Writes NOTHING else: it does not touch the attached brief and does not re-set the task's awaiting flag \u2014 for 'abandoned' on a brief-attached exchange the brief row deliberately stays ACTIVE with the flag down, so the owning gate's "brief already active" path re-surfaces it in place on re-entry. If the exchange is already 'abandoned' (a mechanical cancel landed first) and a DIFFERENT outcome is requested, returns the typed no-op { noop: true, cause: 'exchange-cancelled', exchange } instead of throwing (B-461) \u2014 the CALLING AGENT must then archive any claims it minted in that same turn (claims are minted before conclude; the mint\u2192conclude window can race a cancel). Re-issuing the SAME outcome stays idempotent and returns the row. B-1452: from a conduction worker (HARMONY_CONDUCTION_ID set), an 'incident' exchange may be concluded only once a human has answered its latest round, and never with prior_answers.`,
+  description: `Conclude an elicitation exchange: 'converged' (the agent can now confidently draft a brief that represents the user's intent), 'force-quit' (the human said "best efforts, proceed" \u2014 draft from what you have; mint any claims with provenance 'force-quit'), or 'abandoned'. Sets the exchange status and clears both consumable markers. Then (B-854) lowers the task's awaiting flag when, and only when, that flag still names THIS exchange as an elicitation round (reason 'elicitation-round', ref kind 'elicitation' with this exchange_id) \u2014 a flag raised for a brief or another exchange is never touched. A gate that needs the human again raises the flag afresh by composing its brief (compose_brief) or filing a round. An 'incident' exchange whose latest round no human has answered keeps its flag. It never touches the attached brief \u2014 for 'abandoned' on a brief-attached exchange the brief row deliberately stays ACTIVE with the flag down, so the owning gate's "brief already active" path re-surfaces it in place on re-entry. If the flag write fails after the exchange write landed, it throws saying the conclusion stands. If the exchange is already 'abandoned' (a mechanical cancel landed first) and a DIFFERENT outcome is requested, returns the typed no-op { noop: true, cause: 'exchange-cancelled', exchange } instead of throwing (B-461) \u2014 the CALLING AGENT must then archive any claims it minted in that same turn (claims are minted before conclude; the mint\u2192conclude window can race a cancel). Re-issuing the SAME outcome stays idempotent and returns the row. B-1452: from a conduction worker (HARMONY_CONDUCTION_ID set), an 'incident' exchange may be concluded only once a human has answered its latest round, and never with prior_answers.`,
   inputSchema: {
     type: "object",
     properties: {
@@ -59097,6 +59121,49 @@ async function recordToolHandler(client, projectId, userId, args) {
   });
 }
 
+// src/tools/answered-question-pause.ts
+var REFUSALS = {
+  "exchange-still-active": "The question is still open \u2014 answer it instead.",
+  "reason-not-allow-listed": "Not available on this environment yet: it needs harmony-web's B-854 migration (production gets it at the next promote).",
+  "reason-mismatch": "This ticket is not waiting on a closed question.",
+  "not-awaiting": "This ticket is not waiting on a closed question.",
+  "active-brief-present": "An active brief owns this pause; resolve the brief."
+};
+function mapAckResult(taskId, data) {
+  const row = typeof data === "object" && data !== null ? data : {};
+  if (row.acked === true) {
+    return { task_id: taskId, cleared: true, message: "Cleared: the ticket no longer claims it is waiting on you." };
+  }
+  const reason = typeof row.reason === "string" ? row.reason : "unknown";
+  return {
+    task_id: taskId,
+    cleared: false,
+    reason,
+    message: REFUSALS[reason] ?? `Not cleared (${reason}).`
+  };
+}
+async function clearAnsweredQuestionPause(client, projectId, args) {
+  if (!args || !args.task_id) throw new Error("task_id is required");
+  const taskId = await resolveTaskId(client, projectId, args.task_id);
+  const { data, error: error2 } = await client.rpc("ack_awaiting_pause", {
+    task_id: taskId,
+    expected_reason: ELICITATION_ROUND_REASON
+  });
+  if (error2) throw new Error(`clear_answered_question_pause failed: ${error2.message}`);
+  return mapAckResult(taskId, data);
+}
+var clearAnsweredQuestionPauseTool = {
+  name: "clear_answered_question_pause",
+  description: `Clear a ticket's "waiting on you" flag when the question it names is already closed (B-854) \u2014 the stale flag an elicitation round left behind after its exchange was concluded. It cannot clear any other kind of pause: a brief, a release approval or a review keeps its flag. Returns { cleared, reason?, message }; when the question is still open it refuses and says to answer it instead, and when an active brief owns the pause it says to resolve the brief.`,
+  inputSchema: {
+    type: "object",
+    properties: {
+      task_id: { type: "string", description: "The ticket \u2014 UUID, task number, or visual ID (e.g., B-43)" }
+    },
+    required: ["task_id"]
+  }
+};
+
 // src/tools/leg-cost-record.ts
 var LEG_COST_COLS = "id, conduction_id, task_id, leg_key, gate, model, invocation_index, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, cache_creation_1h_input_tokens, cache_creation_5m_input_tokens, thinking_tokens, total_cost_usd, cost_source, num_turns, duration_ms, duration_api_ms, session_id, is_error, service_tier, created_at";
 var RUNTIME_COLS = ["runtime", "credential_kind", "cost_regime"];
@@ -59172,6 +59239,8 @@ function registerTools(disabledFeatures) {
     submitElicitationAnswersTool,
     // B-1452 — a leg that exposed a credential raises an incident a human sees first.
     raiseIncidentTool,
+    // B-854 — the narrow clear for a stale flag left on a closed question (never any other pause).
+    clearAnsweredQuestionPauseTool,
     advanceWorkflowTool,
     referenceKnowledgeTool,
     listTicketKnowledgeTool,
@@ -59507,6 +59576,9 @@ async function handleToolCall(name, args, client, projectId, userId) {
         break;
       case "raise_incident":
         result = await raiseIncident(client, projectId, userId, args);
+        break;
+      case "clear_answered_question_pause":
+        result = await clearAnsweredQuestionPause(client, projectId, { task_id: args?.task_id });
         break;
       case "advance_workflow":
         result = await advanceWorkflow(client, projectId, args);
