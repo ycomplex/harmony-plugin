@@ -211,6 +211,17 @@ b772_finish_cross_conduction_resume() {
       return 0
     fi
   fi
+  # B-1527: the token ceiling — measure the sibling session's context in tokens (stderr passes
+  # through as the guard's decision line; stdout is the verdict). Only a literal `skip ` verdict
+  # declines; anything else (resume, empty, an error) continues exactly as before. The ticket
+  # comment is posted later by provision.sh (this runs before `harmony login`).
+  local b1527_out
+  b1527_out="$(node "$plugin_dir/dist/bin/harmony.js" session resume-guard "$SIBLING_SESSION_PATH" --path cross-conduction)" || true
+  if [[ "$b1527_out" == "skip "* ]]; then
+    export HARMONY_RESUME_SKIPPED="${b1527_out#skip } cross-conduction"
+    echo "entrypoint: B-1527 sibling session $SIBLING_SESSION_ID is over the resume context ceiling ($b1527_out) — NOT injecting --resume, starting fresh." >&2
+    return 0
+  fi
   # B-895: the CLI resolves `--resume <id>` purely by scanning $HOME/.claude/projects — which, for
   # THIS conduction, is symlinked (above) onto $TRANSCRIPT_SUBTREE/projects, NOT onto the SIBLING
   # conduction's own $TRANSCRIPT_SUBTREE/projects subtree the discovery above found the session
