@@ -182,6 +182,13 @@ node "$HARMONY_PLUGIN_DIR/scripts/mint-installation-token.mjs" --base "$HOME/.ha
 figma_launch_context
 printf 'HARMONY_FIGMA_CONTEXT_B64=%s\n' "$FIGMA_CONTEXT_B64" >> "$ENV_FILE"
 FIGMA_MOUNTS=""
+# B-1523: refuse a run.env the host's docker --env-file would read only in part, before anything is shipped to the
+# host: every line under 60000 bytes, and every written key in the guard's own parse of the file. A refusal names
+# the key and its byte count, never the value, and exits through the cleanup trap above.
+# shellcheck source=container/leg-env-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/leg-env-guard.sh"
+leg_env_guard_cap docker-host-worker-launch "$ENV_FILE" envfile 60000 || exit 1
+leg_env_guard_keys docker-host-worker-launch "$ENV_FILE" envfile || exit 1
 
 # 4. Create the host-side run directory (private to the SSH user), stamp the two files the host's
 #    idle script reads (.last-launch: "a launch happened now"; .engine-volumes/<ticket>: "this
@@ -197,6 +204,9 @@ if [ -n "$CODEX_PROVIDER_KEY_FILE" ]; then
     { cat "$ENV_FILE"; printf '%s=' "$CODEX_PROVIDER_ENV_KEY"; tr -d '\r\n' < "$CODEX_PROVIDER_KEY_FILE"; printf '\n'; } > "$PROVIDER_RUN_ENV"
   )
   chmod 600 "$PROVIDER_RUN_ENV"
+  # B-1523: the same two checks on the copy that is actually shipped (it adds the provider key's line).
+  leg_env_guard_cap docker-host-worker-launch "$PROVIDER_RUN_ENV" envfile 60000 || exit 1
+  leg_env_guard_keys docker-host-worker-launch "$PROVIDER_RUN_ENV" envfile || exit 1
   dh_ssh_setup "$PROVIDER_RUN_ENV" "umask 077; cat > \"$REMOTE_RUN/run.env\""
   rm -f "$PROVIDER_RUN_ENV"
 else

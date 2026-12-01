@@ -211,7 +211,12 @@ describe.skipIf(!CAPABLE)('gke-worker-launch.sh — the four steps (EXECUTED aga
     const idx = (prefix: string) => v.findIndex((c) => c.includes(prefix));
     const iApply = idx('apply -f -');
     const iJob = idx('create -f -');
-    const iRender = idx('create secret generic');
+    // B-1523: a client-side dry-run of the leg secret runs first, as the key-set pre-flight (nothing created yet);
+    // the real render is the last one, after the Job exists.
+    const iPreflight = idx('create secret generic');
+    const iRender = v.map((c, i) => (c.includes('create secret generic') ? i : -1)).reduce((a, b) => Math.max(a, b), -1);
+    expect(iPreflight).toBeLessThan(iApply);
+    expect(v[iPreflight]).toContain('--dry-run=client');
     expect(iApply).toBeGreaterThan(-1);
     expect(iApply).toBeLessThan(iJob);
     expect(iJob).toBeLessThan(iRender);

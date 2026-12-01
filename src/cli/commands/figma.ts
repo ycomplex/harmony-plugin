@@ -146,7 +146,7 @@ async function authorizeFigma(): Promise<Record<string, unknown>> {
 }
 
 /** B-1325: the launch context the worker was handed (same decode as the preflight); null when none/disconnected. */
-function readLaunchContext(): FigmaMetadata | null {
+export function readLaunchContext(): FigmaMetadata | null {
   const raw = process.env.HARMONY_FIGMA_CONTEXT_B64;
   if (!raw) return null;
   try {

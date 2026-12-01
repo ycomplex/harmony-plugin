@@ -42,8 +42,39 @@ case "$all" in
     for a in "$@"; do case "$a" in --from-env-file=*)
       f="${a#--from-env-file=}"; stat -c %a "$f" > "$STUB_LOGS/envfile-mode"; cp "$f" "$STUB_LOGS/envfile-copy"; echo "$f" > "$STUB_LOGS/envfile-path" ;;
     esac; done
-    # --dry-run=client -o json: print the manifest (a placeholder value; the real one stays in the env file)
-    case "$all" in *"--dry-run=client"*) printf '{"apiVersion":"v1","kind":"Secret","metadata":{"name":"%s"},"data":{"GIT_TOKEN":"eA=="}}' "${args[3]}" ;; esac ;;
+    # --dry-run=client -o json: print the manifest. B-1523: .data carries the keys kubectl itself would read —
+    # an env file's keys (each value a placeholder, base64 "x"), read like kubectl 1.32 reads it: a bufio.Scanner
+    # with a 64 KiB token cap whose error is ignored, so the first line over 65536 bytes (with its newline) and
+    # every line after it are dropped silently. --from-file=<key>=<path> contributes <key>.
+    # STUB_DRYRUN_DROP_KEY + STUB_DRYRUN_DROP_FROM=<n>: from the n-th env-file dry-run on, that key is missing
+    # from .data (a consumer that loses a key between the pre-flight and the real create).
+    case "$all" in *"--dry-run=client"*)
+      node -e '
+        const fs = require("fs"); const name = process.argv[1]; const data = {};
+        for (const a of process.argv.slice(2)) {
+          if (a.startsWith("--from-file=")) { const v = a.slice(12); const eq = v.indexOf("="); data[eq === -1 ? v.split("/").pop() : v.slice(0, eq)] = "eA=="; }
+          if (!a.startsWith("--from-env-file=")) continue;
+          const buf = fs.readFileSync(a.slice(16)); let start = 0, first = true;
+          for (let i = 0; i <= buf.length; i++) {
+            if (i < buf.length && buf[i] !== 10) continue;
+            if (i === buf.length && i === start) break;
+            if (i - start + (i < buf.length ? 1 : 0) > 65536) break;
+            let line = buf.subarray(start, i).toString("utf8").replace(/\r$/, "");
+            if (first) line = line.replace(/^\uFEFF/, ""); first = false; start = i + 1;
+            line = line.replace(/^\s+/, "");
+            if (!line || line[0] === "#") continue;
+            const eq = line.indexOf("="); data[eq === -1 ? line : line.slice(0, eq)] = "eA==";
+          }
+        }
+        if (process.argv.some((a) => a.startsWith("--from-env-file="))) {
+          const f = process.env.STUB_LOGS + "/envfile-dryruns"; let n = 0;
+          try { n = Number(fs.readFileSync(f, "utf8")); } catch {}
+          fs.writeFileSync(f, String(++n));
+          if (process.env.STUB_DRYRUN_DROP_KEY && n >= Number(process.env.STUB_DRYRUN_DROP_FROM || 1)) delete data[process.env.STUB_DRYRUN_DROP_KEY];
+        }
+        process.stdout.write(JSON.stringify({ apiVersion: "v1", kind: "Secret", metadata: { name }, data }));
+      ' "${args[3]}" "${args[@]:4}" ;;
+    esac ;;
   "create -f -")
     body="$(cat)"
     case "$body" in
