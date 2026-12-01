@@ -65,6 +65,8 @@ export const CONDUCTOR_TRACKED: readonly RuntimePath[] = [
   { path: 'container/docker-host-common.sh', readBy: 'sourced by the three docker-host scripts' },
   { path: 'container/gke/', readBy: 'gke profile templates, gke-common.sh, gke-render-leg.mjs, gke-startup-status.mjs, the sweep' },
   { path: 'container/figma/launch-context.sh', readBy: 'sourced by every launcher (B-1201)' },
+  { path: 'container/figma/launch-metadata-keys.json', readBy: 'container/figma/launch-context.sh: the launch-metadata allowlist (B-1523)' },
+  { path: 'container/leg-env-guard.sh', readBy: 'sourced by the gke, cloud and docker-host launchers (B-1523)' },
   { path: 'container/codex-provider-launch.sh', readBy: 'sourced by every launcher (B-1178)' },
   { path: 'container/codex-token-launch.sh', readBy: 'sourced by every launcher (B-1306)' },
   { path: 'scripts/mint-installation-token.mjs', readBy: 'every launcher: mints the leg token and env file' },
