@@ -1,0 +1,15 @@
+[
+  "state",
+  "connections_enabled",
+  "workspace_id",
+  "generation",
+  "handle",
+  "library_file_key",
+  "working_file_key",
+  "access_expires_at",
+  "access_version",
+  "pat_version",
+  "library_map_version",
+  "library_refreshed_at",
+  "library_map_error"
+]

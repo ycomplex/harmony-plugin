@@ -38,6 +38,8 @@ MODEL="${4:-}"
 HERE="$(dirname "${BASH_SOURCE[0]}")"
 # shellcheck source=gke-common.sh
 . "$HERE/gke-common.sh"
+# shellcheck source=../leg-env-guard.sh
+. "$HERE/../leg-env-guard.sh"
 
 # --- Codex (B-1076 parity): same adapter probe and metered-credential refusals as the cloud launcher.
 CODEX_RUN=0
@@ -259,6 +261,15 @@ render() {  # $1 = what: pvc | job
   node "$HERE/gke-render-leg.mjs"
 }
 
+# B-1523: refuse a leg secret kubectl would deliver only in part, BEFORE the PVC, the Job or any Secret exists.
+# kubectl reads --from-env-file with a 64 KiB per-line scanner and ignores its error: an over-long line drops that
+# line and every later one (GIT_TOKEN among them) while kubectl exits 0. So: every line under 60000 bytes, and the
+# client-side dry-run's .data keys equal the keys written. A refusal names the key, never the value; the EXIT trap
+# removes the env file and the Figma token directory.
+leg_env_guard_cap gke-worker-launch "$LEG_ENV_FILE" envfile 60000 || exit 1
+"${KUBECTL[@]}" create secret generic "$LEG_SECRET" --from-env-file="$LEG_ENV_FILE" --dry-run=client -o json \
+  | leg_env_guard_keys gke-worker-launch "$LEG_ENV_FILE" envfile secret-json || exit 1
+
 render pvc | "${KUBECTL[@]}" apply -f - >/dev/null
 # The Job first, then its per-leg secret CREATED already owned by it (deleting the Job — reap, TTL — deletes the
 # secret). One create, no get/patch: the remote conductor's Role (container/conductor/k8s/rbac-legs.yaml) may create
@@ -276,7 +287,10 @@ if [ -n "$FIGMA_SECRET" ]; then
   fi
   rm -rf "$FIGMA_TOKEN_DIR"
 fi
+# B-1523: the same key-set check again inside the real create pipe (the manifest passes through unchanged when
+# every written key is in it); a mismatch fails the pipe and takes the delete-Job path below.
 if ! "${KUBECTL[@]}" create secret generic "$LEG_SECRET" --from-env-file="$LEG_ENV_FILE" --dry-run=client -o json \
+  | leg_env_guard_keys gke-worker-launch "$LEG_ENV_FILE" envfile secret-json-tee \
   | JOB_NAME="$JOB_NAME" JOB_UID="$JOB_UID" node -e '
       let s = ""; process.stdin.on("data", (d) => (s += d)); process.stdin.on("end", () => {
         const o = JSON.parse(s);

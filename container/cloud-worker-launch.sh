@@ -541,6 +541,16 @@ fi
 . "$(dirname "${BASH_SOURCE[0]}")/figma/launch-context.sh"
 figma_launch_context
 printf 'HARMONY_FIGMA_CONTEXT_B64: "%s"\n' "$FIGMA_CONTEXT_B64" >> "$EXEC_ENV_FILE"
+# B-1523: the env-vars YAML is complete (the line above is its last write); refuse it before the one gcloud call
+# that consumes it if a value is over Cloud Run's 32 KB per-variable limit or a written key would not parse.
+# A refusal names the key and its byte count, never the value; the EXIT trap releases the launch lock.
+# shellcheck source=leg-env-guard.sh
+. "$(dirname "${BASH_SOURCE[0]}")/leg-env-guard.sh"
+if ! leg_env_guard_cap cloud-worker-launch "$EXEC_ENV_FILE" yaml 32000 \
+  || ! leg_env_guard_keys cloud-worker-launch "$EXEC_ENV_FILE" yaml; then
+  rm -f "$EXEC_ENV_FILE"
+  exit 1
+fi
 FIGMA_BINDINGS=(--remove-secrets=/secrets/figma/access-token,/secrets/figma/pat)
 if [ -n "$FIGMA_ACCESS_REF" ]; then
   FIGMA_ACCESS_NAME="$(printf '%s' "$FIGMA_ACCESS_REF" | cut -d/ -f4)"
