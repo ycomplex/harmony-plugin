@@ -5,7 +5,8 @@
 //   start_elicitation          — open (or return) the one active exchange for a task
 //   file_elicitation_round     — lint + append a round, hand the ball to the human
 //   get_elicitation            — read the active (or most recent) exchange
-//   conclude_elicitation       — close the exchange (converged | force-quit | abandoned)
+//   conclude_elicitation       — close the exchange (converged | force-quit | abandoned) and lower
+//                                the task's flag while it still names this exchange (B-854)
 //   submit_elicitation_answers — record terminal-given answers to the OPEN round and hand the ball
 //                                back to the agent, without asking again or concluding (B-893)
 //
@@ -73,6 +74,49 @@ function refuseWorkerOnIncident(
       'Only a human releases an incident, by answering its round ("resume" or "stop") on the web or in the seat. ' +
       'Make no further change and end your turn. Nothing was written.',
   );
+}
+
+/** B-854: the awaiting reason an elicitation round raises on its task. */
+export const ELICITATION_ROUND_REASON = 'elicitation-round';
+
+/** B-854: the `kind` an elicitation round's `awaiting_human_ref` carries. */
+export const ELICITATION_REF_KIND = 'elicitation';
+
+export interface ElicitationRoundRefInput {
+  exchange_id: string;
+  round: number;
+  gate?: string | null;
+  /** B-1452: set on every round of an incident exchange. */
+  incident?: string;
+  /** In-process extras written in the same task write (raise_incident's `incident` marker). */
+  extra?: Record<string, unknown>;
+}
+
+/**
+ * B-854: the ONE builder for the `awaiting_human_ref` a filed round writes. conclude_elicitation's
+ * flag-lowering filter and `refNamesExchange` both read the fields it writes, so a change here is a
+ * change to both — the contract test (elicitation-flag.test.ts) pins them together.
+ */
+export function elicitationRoundRef(input: ElicitationRoundRefInput): Record<string, unknown> {
+  return {
+    kind: ELICITATION_REF_KIND,
+    exchange_id: input.exchange_id,
+    round: input.round,
+    gate: input.gate ?? null,
+    ...(input.incident ? { incident: input.incident } : {}),
+    ...(input.extra ?? {}),
+  };
+}
+
+/**
+ * B-854: true iff a task's awaiting reason + ref name THIS exchange as an elicitation round — i.e.
+ * the flag is the one `elicitationRoundRef` wrote for it, not a brief's pause or another exchange's.
+ */
+export function refNamesExchange(reason: unknown, ref: unknown, exchangeId: string): boolean {
+  if (reason !== ELICITATION_ROUND_REASON) return false;
+  if (typeof ref !== 'object' || ref === null) return false;
+  const r = ref as { kind?: unknown; exchange_id?: unknown };
+  return r.kind === ELICITATION_REF_KIND && r.exchange_id === exchangeId;
 }
 
 /** True when the exchange's last filed round carries at least one answer. */
@@ -319,19 +363,19 @@ export async function fileElicitationRound(
     .from('tasks')
     .update({
       awaiting_human_input: true,
-      awaiting_human_reason: 'elicitation-round',
+      awaiting_human_reason: ELICITATION_ROUND_REASON,
       // `gate` rides along (B-462) so surfaces can group/label the round by the lifecycle gate the
       // exchange serves without re-fetching the exchange (the Queue card's gate pill reads it).
       // B-1452: every round on an incident exchange carries the `incident` marker (a re-asked release
       // question included), so the watch and the queue keep surfacing it first.
-      awaiting_human_ref: {
-        kind: 'elicitation',
+      // B-854: built by the shared builder conclude_elicitation's lowering filter keys on.
+      awaiting_human_ref: elicitationRoundRef({
         exchange_id: exchange.id,
         round: n,
-        gate: exchange.gate ?? null,
+        gate: exchange.gate,
         ...(exchange.trigger === INCIDENT_TRIGGER ? { incident: INCIDENT_KIND_CREDENTIAL_EXPOSURE } : {}),
-        ...(internal.refExtra ?? {}),
-      },
+        extra: internal.refExtra,
+      }),
     })
     .eq('id', exchange.task_id);
   if (taskErr) throw new Error(taskErr.message);
@@ -483,9 +527,8 @@ export async function concludeElicitation(
     roundsUpdate = { rounds: echoed.rounds! };
   }
 
-  // ONLY the exchange row is written: status + clear both consumable markers (+ the terminal echo
-  // above, when given). Deliberately does NOT touch the attached brief or the task's awaiting flag —
-  // see the tool description for why.
+  // Write 1 — the exchange row: status + clear both consumable markers (+ the terminal echo above,
+  // when given). Never touches the attached brief — see the tool description for why.
   const { data, error } = await client
     .from('elicitation_exchanges')
     .update({ status: args.outcome, answers_submitted_at: null, force_quit_requested_at: null, ...roundsUpdate })
@@ -493,13 +536,43 @@ export async function concludeElicitation(
     .select(EXCHANGE_COLS)
     .single();
   if (error) throw new Error(error.message);
+
+  // Write 2 (B-854) — lower the task's awaiting flag, but ONLY while it still names this exchange as
+  // an elicitation round. Without it, a round answered in the terminal and concluded with no brief
+  // following (worker-question, inception-semantics) left the ticket claiming it needed the human
+  // forever. An incident flag a human has not answered is never lowered (B-1452).
+  const finalRounds = 'rounds' in roundsUpdate ? roundsUpdate.rounds : exchange.rounds;
+  if (exchange.trigger !== INCIDENT_TRIGGER || latestRoundAnswered(finalRounds)) {
+    await lowerRoundFlag(client, exchange);
+  }
   return data;
+}
+
+/**
+ * B-854: one filtered update — the filter IS the predicate (`refNamesExchange`), evaluated in the
+ * database, so a flag raised meanwhile for a brief or for another exchange can never be clobbered.
+ * A task whose flag names something else matches no row and is left alone.
+ */
+async function lowerRoundFlag(client: SupabaseClient, exchange: ExchangeRow): Promise<void> {
+  const { error } = await client
+    .from('tasks')
+    .update({ awaiting_human_input: false, awaiting_human_reason: null, awaiting_human_ref: null })
+    .eq('id', exchange.task_id)
+    .eq('awaiting_human_reason', ELICITATION_ROUND_REASON)
+    .eq('awaiting_human_ref->>kind', ELICITATION_REF_KIND)
+    .eq('awaiting_human_ref->>exchange_id', exchange.id);
+  if (error) {
+    throw new Error(
+      `exchange ${exchange.id} was concluded, but lowering the task's awaiting flag failed: ${error.message}. ` +
+        'The conclusion stands; clear the stale flag with clear_answered_question_pause (harmony pause clear-answered).',
+    );
+  }
 }
 
 export const concludeElicitationTool = {
   name: 'conclude_elicitation',
   description:
-    "Conclude an elicitation exchange: 'converged' (the agent can now confidently draft a brief that represents the user's intent), 'force-quit' (the human said \"best efforts, proceed\" — draft from what you have; mint any claims with provenance 'force-quit'), or 'abandoned'. Sets the exchange status and clears both consumable markers. Writes NOTHING else: it does not touch the attached brief and does not re-set the task's awaiting flag — for 'abandoned' on a brief-attached exchange the brief row deliberately stays ACTIVE with the flag down, so the owning gate's \"brief already active\" path re-surfaces it in place on re-entry. If the exchange is already 'abandoned' (a mechanical cancel landed first) and a DIFFERENT outcome is requested, returns the typed no-op { noop: true, cause: 'exchange-cancelled', exchange } instead of throwing (B-461) — the CALLING AGENT must then archive any claims it minted in that same turn (claims are minted before conclude; the mint→conclude window can race a cancel). Re-issuing the SAME outcome stays idempotent and returns the row. B-1452: from a conduction worker (HARMONY_CONDUCTION_ID set), an 'incident' exchange may be concluded only once a human has answered its latest round, and never with prior_answers.",
+    "Conclude an elicitation exchange: 'converged' (the agent can now confidently draft a brief that represents the user's intent), 'force-quit' (the human said \"best efforts, proceed\" — draft from what you have; mint any claims with provenance 'force-quit'), or 'abandoned'. Sets the exchange status and clears both consumable markers. Then (B-854) lowers the task's awaiting flag when, and only when, that flag still names THIS exchange as an elicitation round (reason 'elicitation-round', ref kind 'elicitation' with this exchange_id) — a flag raised for a brief or another exchange is never touched. A gate that needs the human again raises the flag afresh by composing its brief (compose_brief) or filing a round. An 'incident' exchange whose latest round no human has answered keeps its flag. It never touches the attached brief — for 'abandoned' on a brief-attached exchange the brief row deliberately stays ACTIVE with the flag down, so the owning gate's \"brief already active\" path re-surfaces it in place on re-entry. If the flag write fails after the exchange write landed, it throws saying the conclusion stands. If the exchange is already 'abandoned' (a mechanical cancel landed first) and a DIFFERENT outcome is requested, returns the typed no-op { noop: true, cause: 'exchange-cancelled', exchange } instead of throwing (B-461) — the CALLING AGENT must then archive any claims it minted in that same turn (claims are minted before conclude; the mint→conclude window can race a cancel). Re-issuing the SAME outcome stays idempotent and returns the row. B-1452: from a conduction worker (HARMONY_CONDUCTION_ID set), an 'incident' exchange may be concluded only once a human has answered its latest round, and never with prior_answers.",
   inputSchema: {
     type: 'object' as const,
     properties: {

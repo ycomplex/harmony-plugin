@@ -350,19 +350,35 @@ describe('concludeElicitation', () => {
     expect(result).toEqual(concluded);
   });
 
-  it("'abandoned' writes ONLY the exchange — never tasks, never briefs", async () => {
+  it("'abandoned' writes the exchange and the FILTERED flag-lowering — never briefs (B-854)", async () => {
     const abandoned = { ...exchangeRow, brief_id: 'brief-1', status: 'abandoned' };
     const client = makeClient([{ data: { ...exchangeRow, brief_id: 'brief-1' } }, { data: abandoned }]);
     await concludeElicitation(client, PROJECT_ID, { task_id: 'task-1', outcome: 'abandoned' });
     // The abandon contract: the attached brief stays active with the task flag down — gate re-entry
-    // re-surfaces it. So NO tasks write and NO briefs write may happen here.
-    expect(client.from).not.toHaveBeenCalledWith('tasks');
+    // re-surfaces it. So NO briefs write may happen here. Since B-854 the task's flag is lowered,
+    // but only through the filter that names THIS exchange's round (never a brief's pause).
     expect(client.from).not.toHaveBeenCalledWith('briefs');
-    expect(client.from).toHaveBeenCalledWith('elicitation_exchanges');
-    expect(client.update).toHaveBeenCalledTimes(1);
-    expect(client.update).toHaveBeenCalledWith(
+    expect(client.from.mock.calls.map((c: unknown[]) => c[0])).toEqual([
+      'elicitation_exchanges', 'elicitation_exchanges', 'tasks',
+    ]);
+    expect(client.update).toHaveBeenCalledTimes(2);
+    expect(client.update.mock.calls[0][0]).toEqual(
       expect.objectContaining({ status: 'abandoned', answers_submitted_at: null, force_quit_requested_at: null }),
     );
+    expect(client.update.mock.calls[1][0]).toEqual({
+      awaiting_human_input: false, awaiting_human_reason: null, awaiting_human_ref: null,
+    });
+    expect(client.eq).toHaveBeenCalledWith('awaiting_human_reason', 'elicitation-round');
+    expect(client.eq).toHaveBeenCalledWith('awaiting_human_ref->>kind', 'elicitation');
+    expect(client.eq).toHaveBeenCalledWith('awaiting_human_ref->>exchange_id', 'ex-1');
+  });
+
+  it('a failed flag write after the exchange write throws, saying the conclusion stands (B-854)', async () => {
+    const concluded = { ...exchangeRow, status: 'converged' };
+    const client = makeClient([{ data: exchangeRow }, { data: concluded }, { data: null, error: { message: 'permission denied' } }]);
+    await expect(
+      concludeElicitation(client, PROJECT_ID, { task_id: 'task-1', outcome: 'converged' }),
+    ).rejects.toThrow(/ex-1 was concluded, but lowering the task's awaiting flag failed: permission denied[\s\S]*conclusion stands/);
   });
 
   it('echoes terminal-given prior_answers to the final round in the concluding write (B-462)', async () => {

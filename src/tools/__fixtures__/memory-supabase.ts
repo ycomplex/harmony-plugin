@@ -33,6 +33,17 @@ const DEFAULTS: Record<string, Row> = {
   },
 };
 
+/** A filter column: a plain column, or PostgREST's `col->>key` JSON text path (B-854), which reads
+ *  the key as text and is NULL (never equal) when the column is not an object or lacks the key. */
+function readColumn(row: Row, column: string): unknown {
+  const path = column.split('->>');
+  if (path.length !== 2) return row[column];
+  const obj = row[path[0]];
+  if (typeof obj !== 'object' || obj === null) return undefined;
+  const v = (obj as Row)[path[1]];
+  return v === undefined || v === null ? undefined : typeof v === 'string' ? v : JSON.stringify(v);
+}
+
 export function memorySupabase(seed: Record<string, Row[]> = {}): MemoryDb {
   const tables: Record<string, Row[]> = {};
   for (const [k, v] of Object.entries(seed)) tables[k] = v.map((r) => structuredClone(r));
@@ -49,7 +60,7 @@ export function memorySupabase(seed: Record<string, Row[]> = {}): MemoryDb {
     let limit: number | null = null;
 
     const matching = (): Row[] => {
-      let rows = tables[table].filter((r) => filters.every(([c, v]) => r[c] === v));
+      let rows = tables[table].filter((r) => filters.every(([c, v]) => readColumn(r, c) === v));
       if (orderBy) {
         const [c, asc] = orderBy;
         rows = [...rows].sort((a, b) => (String(a[c]) < String(b[c]) ? -1 : String(a[c]) > String(b[c]) ? 1 : 0) * (asc ? 1 : -1));
