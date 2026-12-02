@@ -8,15 +8,22 @@
 //
 // B-1528: `context` is the read-only view of the same reader (src/tools/session-context.ts) for
 // shell scripts: one JSON line with the exit read and, given --since, the entry read.
+//
+// B-1534: `prompt-choice`, `record-injection` and `injections` serve provision.sh's prompt choice
+// (src/tools/session-injection.ts): which prompt an invocation sends (full skill or a short
+// continuation), the marker a full injection leaves, and a read-only count. All exit 0 always.
 
 import { Command } from 'commander';
 import { getResumeCeilingFromEnv } from '../../config/run-config.js';
 import {
   measureSessionContext,
   measureSessionContextAtOrAfter,
+  countConductInjections,
+  UNBOUNDED_SCAN,
   type SessionContextResult,
 } from '../../tools/session-context.js';
 import { addComment } from '../../tools/comments.js';
+import { choosePrompt, recordInjection } from '../../tools/session-injection.js';
 import { getAuthenticatedContext } from '../auth.js';
 
 export type ResumePath = 'same-conduction' | 'cross-conduction';
@@ -153,4 +160,80 @@ export function registerSessionCommands(program: Command): void {
         process.exit(0);
       },
     );
+
+  session
+    .command('prompt-choice')
+    .description(
+      'B-1534: print one JSON line {prompt_kind, reason, prompt} — the prompt this invocation sends. ' +
+        'Any failure prints the full prompt with reason chooser-failed; always exits 0.',
+    )
+    .requiredOption('--prompt <p>', 'The full conduct prompt')
+    .requiredOption('--plugin-dir <d>', 'The plugin directory the agent loads')
+    .requiredOption('--invocation <kind>', 'resume | cross-resume | cold | cold-fallback')
+    .option('--session-file <f>', 'The resumed session JSONL')
+    .action((opts: { prompt: string; pluginDir: string; invocation: string; sessionFile?: string }) => {
+      let line: string;
+      try {
+        line = JSON.stringify(
+          choosePrompt({
+            prompt: opts.prompt,
+            pluginDir: opts.pluginDir,
+            invocation: opts.invocation,
+            sessionFile: opts.sessionFile || undefined,
+          }),
+        );
+      } catch {
+        line = JSON.stringify({ prompt_kind: 'full', reason: 'chooser-failed', prompt: opts.prompt });
+      }
+      console.log(line);
+      process.exit(0);
+    });
+
+  session
+    .command('record-injection')
+    .description('B-1534: write the injection marker beside a session transcript after a full prompt. Always exits 0.')
+    .requiredOption('--prompt <p>', 'The full conduct prompt the invocation sent')
+    .requiredOption('--plugin-dir <d>', 'The plugin directory the agent loaded')
+    .requiredOption('--session-file <f>', 'The session JSONL')
+    .requiredOption('--offset <n>', 'Transcript byte size before the invocation')
+    .action((opts: { prompt: string; pluginDir: string; sessionFile: string; offset: string }) => {
+      let error: string | undefined;
+      try {
+        const r = recordInjection({
+          prompt: opts.prompt,
+          pluginDir: opts.pluginDir,
+          sessionFile: opts.sessionFile,
+          transcriptOffset: Number(opts.offset),
+        });
+        if (!r.ok) error = r.error ?? 'unknown';
+      } catch (err) {
+        error = (err as Error)?.message ?? 'unknown';
+      }
+      if (error !== undefined) {
+        process.stderr.write(
+          `B-1534: could not write the injection marker (${error}); the next resume re-sends the full skill.\n`,
+        );
+      }
+      process.exit(0);
+    });
+
+  session
+    .command('injections')
+    .description('B-1534: count the harmony-conduct injections in a session file. Read-only; always exits 0.')
+    .argument('<file>', 'Path to the session JSONL')
+    .action((file: string) => {
+      let line: string;
+      try {
+        // The whole file, with no byte bound: a read-only count must not stop at 64 MiB.
+        const r = countConductInjections(file, { maxScanBytes: UNBOUNDED_SCAN });
+        line =
+          r.status === 'ok'
+            ? `injections=${r.injections} compacted_after_injection=${r.compactedAfterInjection}`
+            : `unreadable ${r.reason}`;
+      } catch (err) {
+        line = `unreadable error (${(err as Error)?.message ?? 'unknown'})`;
+      }
+      console.log(line);
+      process.exit(0);
+    });
 }
