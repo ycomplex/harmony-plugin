@@ -78,6 +78,10 @@ export interface LegCostRecord {
   credential_kind?: string | null;
   /** B-1078: 'plan-included' | 'metered', derived from the credential (deriveCostRegime). */
   cost_regime?: string | null;
+  /** B-1528: the context (tokens) at this invocation's first main turn — a RESUMED invocation only. */
+  context_entry_tokens?: number | null;
+  /** B-1528: the context (tokens) at this invocation's last main turn. Null when unmeasured. */
+  context_exit_tokens?: number | null;
   created_at: string;
 }
 
@@ -107,6 +111,14 @@ export const REFUSAL_COLS = ['refusal_kind', 'refusal_resets_at'] as const;
 
 export function isRefusalColumnError(err: unknown): boolean {
   return isNamedColumnError(err, REFUSAL_COLS);
+}
+
+/** B-1528: the two context-size columns harmony-web's B-1528 migration adds to conduction_leg_costs —
+ *  tolerated exactly like the refusal and runtime columns (the migration may not be live yet). */
+export const CONTEXT_COLS = ['context_entry_tokens', 'context_exit_tokens'] as const;
+
+export function isContextColumnError(err: unknown): boolean {
+  return isNamedColumnError(err, CONTEXT_COLS);
 }
 
 /** The shared "one of THESE columns is unknown/missing" predicate: it must NAME one of `cols`. */
@@ -162,6 +174,11 @@ export interface RecordLegCostArgs {
    *  the B-1149 columns do not exist yet (pre-migration environment). */
   refusal_kind?: 'quota' | 'rate-limit' | null;
   refusal_resets_at?: string | null;
+  /** B-1528: the invocation's context size in tokens (src/tools/session-context.ts). Written ONLY
+   *  when at least one is non-null, and dropped on a retry when the B-1528 columns do not exist yet.
+   *  Null means unmeasured — never 0. */
+  context_entry_tokens?: number | null;
+  context_exit_tokens?: number | null;
 }
 
 /** One WARNING line, stderr only — this module's single failure channel. Mirrors
@@ -291,6 +308,12 @@ export async function recordLegCost(
     // byte-for-byte what it was before.
     let refusalFields: Record<string, unknown> =
       args.refusal_kind ? { refusal_kind: args.refusal_kind, refusal_resets_at: args.refusal_resets_at ?? null } : {};
+    // B-1528: the context columns ride only when at least one was measured, so an unmeasured row's
+    // insert is byte-for-byte what it was before.
+    let contextFields: Record<string, unknown> =
+      args.context_entry_tokens != null || args.context_exit_tokens != null
+        ? { context_entry_tokens: args.context_entry_tokens ?? null, context_exit_tokens: args.context_exit_tokens ?? null }
+        : {};
     let withRuntime = true;
     if (args.id) {
       // Diagnose a reused invocation key before the idempotent DO NOTHING write. A retry with the
@@ -310,9 +333,10 @@ export async function recordLegCost(
     const write = (payload: Record<string, unknown>) => args.id
       ? client.from('conduction_leg_costs').upsert(payload, { onConflict: 'id', ignoreDuplicates: true })
       : client.from('conduction_leg_costs').insert(payload);
-    let { error } = await write({ ...row, ...runtimeFields, ...refusalFields });
-    // At most one retry per optional column group (refusal, runtime) — never a loop on an unrelated error.
-    for (let attempt = 0; attempt < 2 && error; attempt += 1) {
+    let { error } = await write({ ...row, ...runtimeFields, ...refusalFields, ...contextFields });
+    // At most one retry per optional column group (refusal, runtime, context) — never a loop on an
+    // unrelated error.
+    for (let attempt = 0; attempt < 3 && error; attempt += 1) {
       if (Object.keys(refusalFields).length > 0 && isRefusalColumnError(error)) {
         // B-1149 tolerance: harmony-web's refusal-column migration has not reached this environment.
         warn(
@@ -328,10 +352,17 @@ export async function recordLegCost(
             'without runtime/credential_kind/cost_regime — expected until the web migration is promoted.',
         );
         withRuntime = false;
+      } else if (Object.keys(contextFields).length > 0 && isContextColumnError(error)) {
+        // B-1528 tolerance: harmony-web's context-column migration has not reached this environment.
+        warn(
+          `the leg-cost row was rejected for the B-1528 context columns (${errText(error)}); retrying ` +
+            'without context_entry_tokens/context_exit_tokens — expected until the web migration is promoted.',
+        );
+        contextFields = {};
       } else {
         break;
       }
-      ({ error } = await write({ ...row, ...(withRuntime ? runtimeFields : {}), ...refusalFields }));
+      ({ error } = await write({ ...row, ...(withRuntime ? runtimeFields : {}), ...refusalFields, ...contextFields }));
     }
     if (error) {
       warn(

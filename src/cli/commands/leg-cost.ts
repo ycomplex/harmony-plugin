@@ -17,7 +17,9 @@
 // captured operator tail; a nonzero exit or a stray stdout line from a cost accessor would be a
 // diagnostic nicety corrupting the thing it is meant to describe.
 
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { Command } from 'commander';
 import type { SupabaseClient } from '@supabase/supabase-js';
@@ -37,7 +39,8 @@ import { deriveCodexCostUsd, parseClaudeResultJson, resolveCost } from '../../to
 import { fetchCatalogPrice } from '../../tools/catalog-pricing.js';
 import { recordLegCost, resolveLegCostContext } from '../../tools/leg-cost-record.js';
 import { parseCodexRequestUsage } from '../../agents/codex.js';
-import { parseClaudeRefusal } from '../../agents/claude-code.js';
+import { claudeCodeAdapter, parseClaudeRefusal } from '../../agents/claude-code.js';
+import { measureSessionContext, measureSessionContextAtOrAfter } from '../../tools/session-context.js';
 import type { Refusal } from '../../agents/refusal.js';
 import { getAuthenticatedContext } from '../auth.js';
 
@@ -147,6 +150,60 @@ export function resolveAdapterTelemetry(captured: string, model: string | null, 
   }
 }
 
+/** B-1528: locate a Claude session transcript — `<session_id>.jsonl` in any project directory under
+ *  `$HOME/.claude/projects`, the claude-code adapter's own session root and extension. Null when the id is not a plain id or no
+ *  file exists. NEVER THROWS. */
+export function locateClaudeTranscript(sessionId: string, home: string | undefined = process.env.HOME || homedir()): string | null {
+  try {
+    if (!home || !/^[A-Za-z0-9_-]+$/.test(sessionId)) return null;
+    const root = claudeCodeAdapter.session.root.replace('$HOME', home);
+    const name = `${sessionId}${claudeCodeAdapter.session.extension}`;
+    for (const dir of readdirSync(root)) {
+      const candidate = join(root, dir, name);
+      try {
+        if (statSync(candidate).isFile()) return candidate;
+      } catch {
+        // not in this project directory
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** B-1528: an invocation's context size, from its session transcript (src/tools/session-context.ts —
+ *  the one reader). exit = the exit read's tokens when `measured` (compacted / unmeasured → null);
+ *  entry = the first main turn at or after `startedAt`, ONLY for a resumed invocation. Claude only:
+ *  any other runtime, or no session id / transcript, is null for both. Never 0. NEVER THROWS. */
+export function resolveContextTokens(opts: {
+  runtime: string | null;
+  sessionId: string | null | undefined;
+  resumed?: boolean;
+  startedAt?: string;
+  transcript?: string;
+  home?: string;
+}): { context_entry_tokens: number | null; context_exit_tokens: number | null } {
+  const none = { context_entry_tokens: null, context_exit_tokens: null };
+  try {
+    if (opts.runtime !== null && opts.runtime !== DEFAULT_ADAPTER_ID) return none;
+    const file = opts.transcript || (opts.sessionId ? locateClaudeTranscript(opts.sessionId, opts.home) : null);
+    if (!file) return none;
+    const exit = measureSessionContext(file);
+    let entryTokens: number | null = null;
+    if (opts.resumed && opts.startedAt) {
+      const entry = measureSessionContextAtOrAfter(file, opts.startedAt);
+      if (entry.status === 'measured' && entry.tokens > 0) entryTokens = entry.tokens;
+    }
+    return {
+      context_entry_tokens: entryTokens,
+      context_exit_tokens: exit.status === 'measured' && exit.tokens > 0 ? exit.tokens : null,
+    };
+  } catch {
+    return none;
+  }
+}
+
 export function registerLegCostCommands(program: Command): void {
   const legCost = program
     .command('leg-cost')
@@ -207,6 +264,9 @@ export function registerLegCostCommands(program: Command): void {
     .option('--invocation-id <key>', 'Stable invocation identity used as the idempotent cost-row UUID')
     .option('--is-error', 'Mark an invocation failed when its runtime did not emit a terminal event')
     .option('--ack-file <path>', 'Write "recorded" only after the cost row was stored or an identical retry was confirmed')
+    .option('--resumed', 'B-1528: this invocation was launched with --resume (records the entry context size)')
+    .option('--started-at <iso>', 'B-1528: ISO-8601 UTC instant the invocation started (the entry read starts here)')
+    .option('--transcript <path>', 'B-1528: the Claude session transcript; defaults to $HOME/.claude/projects/*/<session_id>.jsonl')
     .action(
       async (opts: {
         file: string;
@@ -224,6 +284,9 @@ export function registerLegCostCommands(program: Command): void {
         invocationId?: string;
         isError?: boolean;
         ackFile?: string;
+        resumed?: boolean;
+        startedAt?: string;
+        transcript?: string;
       }) => {
         const conductionId = opts.conductionId ?? getConductionId();
         if (!conductionId) {
@@ -303,6 +366,18 @@ export function registerLegCostCommands(program: Command): void {
         const workerDuration = Number(opts.durationMs);
         const durationMs = opts.durationMs !== undefined && Number.isFinite(workerDuration) && workerDuration >= 0 ? Math.round(workerDuration) : null;
 
+        // B-1528: the invocation's context size from its Claude transcript. Never throws; Codex and
+        // any unmeasured case record null, never 0.
+        const contextSize = adapterRec || facts.runtime === 'codex'
+          ? { context_entry_tokens: null, context_exit_tokens: null }
+          : resolveContextTokens({
+              runtime: facts.runtime,
+              sessionId: parsed?.session_id ?? null,
+              resumed: Boolean(opts.resumed),
+              startedAt: opts.startedAt,
+              transcript: opts.transcript,
+            });
+
         const recorded = await recordLegCost(client, {
           id: opts.invocationId ? stableInvocationUuid(opts.invocationId) : undefined,
           conduction_id: conductionId,
@@ -331,6 +406,8 @@ export function registerLegCostCommands(program: Command): void {
           cost_regime: facts.cost_regime,
           refusal_kind: refusal?.kind ?? null,
           refusal_resets_at: refusal?.resets_at ?? null,
+          context_entry_tokens: contextSize.context_entry_tokens,
+          context_exit_tokens: contextSize.context_exit_tokens,
         });
         if (opts.ackFile) {
           try { writeFileSync(opts.ackFile, recorded ? 'recorded\n' : 'not-recorded\n', { mode: 0o600 }); }

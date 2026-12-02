@@ -140,3 +140,49 @@ describe('harmony session skip-note (B-1527)', () => {
     expect(err()).toContain('could not comment on DEMO-7 (no login)');
   });
 });
+
+describe('harmony session context (B-1528)', () => {
+  const at = (timestamp: string, cacheRead: number) => ({
+    type: 'assistant',
+    isSidechain: false,
+    timestamp,
+    message: { model: 'm', usage: { input_tokens: 0, cache_read_input_tokens: cacheRead, cache_creation_input_tokens: 0, output_tokens: 1 } },
+  });
+  function resumed(): string {
+    const d = mkdtempSync(join(tmpdir(), 'b1528-cli-'));
+    dirs.push(d);
+    const p = join(d, 's.jsonl');
+    writeFileSync(
+      p,
+      [at('2026-11-30T11:00:00.000Z', 90_000), at('2026-11-30T12:00:01.000Z', 95_000), at('2026-11-30T12:30:00.000Z', 140_000)]
+        .map((l) => JSON.stringify(l))
+        .join('\n') + '\n',
+    );
+    return p;
+  }
+
+  it('prints one JSON line with the exit read and a null entry without --since; exits 0', async () => {
+    expect(await run(['session', 'context', resumed()])).toBe(0);
+    expect(logSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(out())).toEqual({
+      exit: { status: 'measured', tokens: 140_000, timestamp: '2026-11-30T12:30:00.000Z' },
+      entry: null,
+    });
+  });
+
+  it('adds the entry read with --since', async () => {
+    expect(await run(['session', 'context', resumed(), '--since', '2026-11-30T12:00:00.000Z'])).toBe(0);
+    expect(JSON.parse(out())).toEqual({
+      exit: { status: 'measured', tokens: 140_000, timestamp: '2026-11-30T12:30:00.000Z' },
+      entry: { status: 'measured', tokens: 95_000, timestamp: '2026-11-30T12:00:01.000Z' },
+    });
+  });
+
+  it('reports unmeasured (still exit 0) for a missing file', async () => {
+    expect(await run(['session', 'context', '/nonexistent/b1528/s.jsonl', '--since', '2026-11-30T12:00:00.000Z'])).toBe(0);
+    expect(JSON.parse(out())).toEqual({
+      exit: { status: 'unmeasured', reason: 'missing-file' },
+      entry: { status: 'unmeasured', reason: 'missing-file' },
+    });
+  });
+});

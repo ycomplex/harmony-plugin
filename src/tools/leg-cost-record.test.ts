@@ -6,7 +6,15 @@
 // killing the run it was meant to describe.
 
 import { describe, it, expect, vi } from 'vitest';
-import { recordLegCost, listLegCosts, resolveLegCostContext, ownUsageDelta, sumPriorSessionUsage } from './leg-cost-record.js';
+import {
+  recordLegCost,
+  listLegCosts,
+  resolveLegCostContext,
+  ownUsageDelta,
+  sumPriorSessionUsage,
+  isContextColumnError,
+  CONTEXT_COLS,
+} from './leg-cost-record.js';
 
 /** A chainable supabase mock, same shape as conduction-record.test.ts's makeClient: terminal
  *  methods pop a queued response in call order. `insert` is terminal here (recordLegCost awaits the
@@ -331,5 +339,88 @@ describe('B-1149 refusal columns + resumed-thread delta', () => {
     expect(ok.calls.filter((c: { method: string }) => c.method === 'eq').map((c: { args: unknown[] }) => c.args)).toEqual([['conduction_id', 'cond-1'], ['session_id', 'th-1']]);
     const bad = makeClient([{ data: null, error: TABLE_ABSENT }]);
     expect(await sumPriorSessionUsage(bad, { conduction_id: 'cond-1', session_id: 'th-1' })).toBeNull();
+  });
+});
+
+describe('B-1528 context columns', () => {
+  const CONTEXT_ABSENT = { code: 'PGRST204', message: "Could not find the 'context_exit_tokens' column of 'conduction_leg_costs' in the schema cache" };
+  const REFUSAL_ABSENT = { code: 'PGRST204', message: "Could not find the 'refusal_kind' column of 'conduction_leg_costs' in the schema cache" };
+  const inserts = (c: any) => c.calls.filter((x: any) => x.method === 'insert').map((x: any) => x.args[0]);
+
+  it('writes context_entry_tokens / context_exit_tokens when measured', async () => {
+    const client = makeClient([{ error: null }]);
+    expect(await recordLegCost(client, { ...baseArgs, context_entry_tokens: 120_000, context_exit_tokens: 180_500 })).toBe(true);
+    expect(inserts(client)[0]).toMatchObject({ context_entry_tokens: 120_000, context_exit_tokens: 180_500 });
+  });
+
+  it('an exit-only measurement still sends both keys, entry null', async () => {
+    const client = makeClient([{ error: null }]);
+    await recordLegCost(client, { ...baseArgs, context_entry_tokens: null, context_exit_tokens: 42_000 });
+    expect(inserts(client)[0]).toMatchObject({ context_entry_tokens: null, context_exit_tokens: 42_000 });
+  });
+
+  it('an unmeasured row sends no context keys (the insert is unchanged)', async () => {
+    const client = makeClient([{ error: null }]);
+    await recordLegCost(client, { ...baseArgs, context_entry_tokens: null, context_exit_tokens: null });
+    const row = inserts(client)[0];
+    expect('context_entry_tokens' in row).toBe(false);
+    expect('context_exit_tokens' in row).toBe(false);
+  });
+
+  it('TOLERANT: a PGRST204 naming context_exit_tokens ⇒ warned once, retried without both, other fields intact', async () => {
+    const warn = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const client = makeClient([{ error: CONTEXT_ABSENT }, { error: null }]);
+    const ok = await recordLegCost(client, {
+      ...baseArgs,
+      model: 'opus',
+      input_tokens: 10,
+      runtime: 'claude-code',
+      refusal_kind: 'quota',
+      context_entry_tokens: 1000,
+      context_exit_tokens: 2000,
+    });
+    expect(ok).toBe(true);
+    const rows = inserts(client);
+    expect(rows).toHaveLength(2);
+    expect('context_entry_tokens' in rows[1]).toBe(false);
+    expect('context_exit_tokens' in rows[1]).toBe(false);
+    expect(rows[1]).toMatchObject({ conduction_id: 'cond-1', leg_key: 'leg-1', model: 'opus', input_tokens: 10, runtime: 'claude-code', refusal_kind: 'quota' });
+    const lines = warn.mock.calls.map((c) => String(c[0]));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('retrying without context_entry_tokens/context_exit_tokens');
+    expect(lines[0]).toContain('expected until the web migration is promoted');
+    warn.mockRestore();
+  });
+
+  it('refusal AND context columns both missing ⇒ both dropped within the retry ceiling, and the row lands', async () => {
+    const warn = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const client = makeClient([{ error: REFUSAL_ABSENT }, { error: CONTEXT_ABSENT }, { error: null }]);
+    const ok = await recordLegCost(client, { ...baseArgs, refusal_kind: 'rate-limit', context_exit_tokens: 5000 });
+    expect(ok).toBe(true);
+    const rows = inserts(client);
+    expect(rows).toHaveLength(3);
+    expect('refusal_kind' in rows[2]).toBe(false);
+    expect('context_exit_tokens' in rows[2]).toBe(false);
+    expect(rows[2]).toMatchObject({ runtime: null });
+    warn.mockRestore();
+  });
+
+  it('all three groups missing ⇒ three retries, each group dropped once', async () => {
+    const warn = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const RUNTIME_ABSENT = { code: 'PGRST204', message: "Could not find the 'runtime' column of 'conduction_leg_costs' in the schema cache" };
+    const client = makeClient([{ error: CONTEXT_ABSENT }, { error: REFUSAL_ABSENT }, { error: RUNTIME_ABSENT }, { error: null }]);
+    expect(await recordLegCost(client, { ...baseArgs, refusal_kind: 'quota', context_entry_tokens: 7 })).toBe(true);
+    const rows = inserts(client);
+    expect(rows).toHaveLength(4);
+    for (const k of ['refusal_kind', 'runtime', 'context_entry_tokens']) expect(k in rows[3]).toBe(false);
+    warn.mockRestore();
+  });
+
+  it('isContextColumnError names only the context columns', () => {
+    expect(isContextColumnError(CONTEXT_ABSENT)).toBe(true);
+    expect(isContextColumnError({ code: '42703', message: 'column "context_entry_tokens" does not exist' })).toBe(true);
+    expect(isContextColumnError(REFUSAL_ABSENT)).toBe(false);
+    expect(isContextColumnError(TABLE_ABSENT)).toBe(false);
+    expect(CONTEXT_COLS).toEqual(['context_entry_tokens', 'context_exit_tokens']);
   });
 });

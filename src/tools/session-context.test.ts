@@ -1,10 +1,10 @@
 // B-1527: measureSessionContext reads a Claude Code session JSONL from the end and reports the last
 // main-conversation turn's context in tokens, a compaction, or why it could not measure.
 import { describe, it, expect, afterAll } from 'vitest';
-import { mkdtempSync, writeFileSync, rmSync, truncateSync, appendFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, truncateSync, appendFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { measureSessionContext } from './session-context.js';
+import { measureSessionContext, measureSessionContextAtOrAfter } from './session-context.js';
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -120,5 +120,122 @@ describe('measureSessionContext (B-1527)', () => {
     appendFileSync(p, '\n');
     truncateSync(p, 2000 + pad);
     expect(measureSessionContext(p, { maxScanBytes: 1024, chunkBytes: 256 })).toEqual({ status: 'unmeasured', reason: 'scan-bound' });
+  });
+});
+
+describe('measureSessionContextAtOrAfter — the B-1528 entry read', () => {
+  const at = (iso: string, input: number, cacheRead: number, extra: Record<string, unknown> = {}) =>
+    turn(input, cacheRead, 0, { timestamp: iso, ...extra });
+  const SINCE = '2026-11-30T12:00:00.000Z';
+
+  // A resumed session: turns before the resume boundary (the prior invocation), then the resumed
+  // invocation's own records — a sidechain, a synthetic zero, a malformed line and a compaction
+  // all land at or after the boundary before its first real main turn.
+  const resumedSession = () =>
+    file([
+      at('2026-11-30T10:00:00.000Z', 5, 40_000),
+      at('2026-11-30T11:59:59.999Z', 5, 150_000),
+      { type: 'user', timestamp: '2026-11-30T12:00:00.500Z', message: { role: 'user', content: 'continue' } },
+      at('2026-11-30T12:00:01.000Z', 1, 900_000, { isSidechain: true }),
+      {
+        type: 'assistant',
+        timestamp: '2026-11-30T12:00:02.000Z',
+        message: { model: '<synthetic>', usage: { input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 } },
+      },
+      'not json {"assistant"',
+      { type: 'system', subtype: 'compact_boundary', timestamp: '2026-11-30T12:00:03.000Z', compactMetadata: { preTokens: 150_000, postTokens: 20_000 } },
+      at('2026-11-30T12:00:04.000Z', 10, 152_000),
+      at('2026-11-30T12:30:00.000Z', 10, 190_000),
+    ]);
+
+  it('returns the FIRST qualifying main turn at or after since, skipping sidechain, synthetic, malformed and compaction', () => {
+    expect(measureSessionContextAtOrAfter(resumedSession(), SINCE)).toEqual({
+      status: 'measured',
+      tokens: 152_010,
+      timestamp: '2026-11-30T12:00:04.000Z',
+    });
+  });
+
+  it('the exit read on the same file is the last turn', () => {
+    expect(measureSessionContext(resumedSession())).toMatchObject({ status: 'measured', tokens: 190_010 });
+  });
+
+  it('includes a turn exactly AT since', () => {
+    const p = file([at('2026-11-30T11:00:00.000Z', 0, 1000), at(SINCE, 0, 2000)]);
+    expect(measureSessionContextAtOrAfter(p, SINCE)).toMatchObject({ status: 'measured', tokens: 2000 });
+  });
+
+  it('since after every record ⇒ unmeasured', () => {
+    expect(measureSessionContextAtOrAfter(resumedSession(), '2026-12-01T00:00:00.000Z')).toEqual({
+      status: 'unmeasured',
+      reason: 'no-qualifying-record',
+    });
+  });
+
+  it('skips records with a missing or unparseable timestamp', () => {
+    const noTs = turn(0, 500_000, 0) as Record<string, unknown>;
+    delete noTs.timestamp;
+    const p = file([noTs, at('yesterday-ish', 0, 600_000), at('2026-11-30T13:00:00.000Z', 0, 3000)]);
+    expect(measureSessionContextAtOrAfter(p, SINCE)).toMatchObject({ status: 'measured', tokens: 3000 });
+  });
+
+  it('is unmeasured on an invalid since, a missing file and an empty file', () => {
+    expect(measureSessionContextAtOrAfter(resumedSession(), 'not-a-date')).toEqual({ status: 'unmeasured', reason: 'invalid-since' });
+    expect(measureSessionContextAtOrAfter('/nonexistent/b1528/session.jsonl', SINCE)).toEqual({ status: 'unmeasured', reason: 'missing-file' });
+    const p = file([]);
+    writeFileSync(p, '');
+    expect(measureSessionContextAtOrAfter(p, SINCE)).toEqual({ status: 'unmeasured', reason: 'empty-file' });
+  });
+
+  it('finds the turn across several read chunks, including a final line with no newline', () => {
+    const p = file([...Array.from({ length: 100 }, () => noise).flat()]);
+    appendFileSync(p, JSON.stringify(at('2026-11-30T12:10:00.000Z', 0, 64_000)));
+    expect(measureSessionContextAtOrAfter(p, SINCE, { chunkBytes: 97 })).toMatchObject({ status: 'measured', tokens: 64_000 });
+  });
+
+  it('reads backward: finds the first turn at or after since when more than maxScanBytes of older records precede it', () => {
+    // ~30 older qualifying turns plus noise before since, far more than the 2 KiB bound.
+    const older = Array.from({ length: 30 }, (_, i) => [
+      at(`2026-11-30T11:${String(i).padStart(2, '0')}:00.000Z`, 1, 100_000 + i),
+      ...noise,
+    ]).flat();
+    const p = file([
+      ...older,
+      { type: 'user', timestamp: '2026-11-30T12:00:00.500Z', message: { role: 'user', content: 'continue' } },
+      at('2026-11-30T12:00:04.000Z', 10, 152_000),
+      at('2026-11-30T12:10:00.000Z', 10, 170_000),
+      at('2026-11-30T12:30:00.000Z', 10, 190_000),
+    ]);
+    const opts = { maxScanBytes: 2048, chunkBytes: 256 };
+    expect(readFileSync(p).length).toBeGreaterThan(4 * opts.maxScanBytes);
+    expect(measureSessionContextAtOrAfter(p, SINCE, opts)).toEqual({
+      status: 'measured',
+      tokens: 152_010,
+      timestamp: '2026-11-30T12:00:04.000Z',
+    });
+  });
+
+  it('is unmeasured (scan-bound), not the earliest turn seen, when the bound is reached while every turn seen is at or after since', () => {
+    // The invocation alone wrote more than the bound: a before-since turn exists, but only past it.
+    const p = file([
+      at('2026-11-30T11:00:00.000Z', 0, 1000),
+      ...Array.from({ length: 30 }, (_, i) => [at(`2026-11-30T12:${String(i + 1).padStart(2, '0')}:00.000Z`, 0, 50_000 + i), ...noise]).flat(),
+    ]);
+    const opts = { maxScanBytes: 1024, chunkBytes: 256 };
+    expect(measureSessionContextAtOrAfter(p, SINCE, opts)).toEqual({ status: 'unmeasured', reason: 'scan-bound' });
+    // Unbounded, the same file measures its first at-or-after turn.
+    expect(measureSessionContextAtOrAfter(p, SINCE)).toMatchObject({ status: 'measured', tokens: 50_000, timestamp: '2026-11-30T12:01:00.000Z' });
+  });
+
+  it('stops at a qualifying turn before since even when the resumed turns span several chunks', () => {
+    const p = file([
+      at('2026-11-30T10:00:00.000Z', 0, 7),
+      at('2026-11-30T11:00:00.000Z', 0, 1000),
+      ...noise,
+      at('2026-11-30T12:05:00.000Z', 0, 2000),
+      ...noise,
+      at('2026-11-30T12:06:00.000Z', 0, 3000),
+    ]);
+    expect(measureSessionContextAtOrAfter(p, SINCE, { chunkBytes: 13 })).toMatchObject({ status: 'measured', tokens: 2000 });
   });
 });

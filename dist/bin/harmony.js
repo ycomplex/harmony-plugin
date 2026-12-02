@@ -3983,8 +3983,8 @@ var require_RealtimeChannel = __commonJS({
       }
       /** @internal */
       _notThisChannelEvent(event, ref) {
-        const { close, error: error2, leave, join: join23 } = constants_1.CHANNEL_EVENTS;
-        const events2 = [close, error2, leave, join23];
+        const { close, error: error2, leave, join: join24 } = constants_1.CHANNEL_EVENTS;
+        const events2 = [close, error2, leave, join24];
         return ref && events2.includes(event) && ref !== this.joinPush.ref;
       }
       /** @internal */
@@ -76691,8 +76691,8 @@ var DEFAULT_CHUNK_BYTES = 1024 * 1024;
 function finiteNonNeg(v2) {
   return typeof v2 === "number" && Number.isFinite(v2) && v2 >= 0 ? v2 : void 0;
 }
-function classifyLine(line2) {
-  if (!line2.includes('"assistant"') && !line2.includes("compact_boundary")) return null;
+function parseRecord(line2, wantCompact) {
+  if (!line2.includes('"assistant"') && !(wantCompact && line2.includes("compact_boundary"))) return null;
   let rec;
   try {
     rec = JSON.parse(line2);
@@ -76700,16 +76700,19 @@ function classifyLine(line2) {
     return null;
   }
   if (!rec || typeof rec !== "object") return null;
-  const r = rec;
-  if (r.type === "system" && r.subtype === "compact_boundary") {
-    const meta = r.compactMetadata && typeof r.compactMetadata === "object" ? r.compactMetadata : {};
-    const out2 = { status: "compacted" };
-    const pre = finiteNonNeg(meta.preTokens);
-    const post2 = finiteNonNeg(meta.postTokens);
-    if (pre !== void 0) out2.preTokens = pre;
-    if (post2 !== void 0) out2.postTokens = post2;
-    return out2;
-  }
+  return rec;
+}
+function compactVerdict(r) {
+  if (r.type !== "system" || r.subtype !== "compact_boundary") return null;
+  const meta = r.compactMetadata && typeof r.compactMetadata === "object" ? r.compactMetadata : {};
+  const out = { status: "compacted" };
+  const pre = finiteNonNeg(meta.preTokens);
+  const post2 = finiteNonNeg(meta.postTokens);
+  if (pre !== void 0) out.preTokens = pre;
+  if (post2 !== void 0) out.postTokens = post2;
+  return out;
+}
+function turnVerdict(r) {
   if (r.type !== "assistant") return null;
   if (r.isSidechain === true) return null;
   const msg = r.message;
@@ -76729,9 +76732,12 @@ function classifyLine(line2) {
   if (typeof r.timestamp === "string") out.timestamp = r.timestamp;
   return out;
 }
-function measureSessionContext(path5, opts = {}) {
-  const maxScan = opts.maxScanBytes ?? DEFAULT_SESSION_SCAN_BYTES;
-  const chunkSize = Math.max(1, opts.chunkBytes ?? DEFAULT_CHUNK_BYTES);
+function classifyLine(line2) {
+  const r = parseRecord(line2, true);
+  if (!r) return null;
+  return compactVerdict(r) ?? turnVerdict(r);
+}
+function withSessionFile(path5, body) {
   let fd;
   try {
     try {
@@ -76742,33 +76748,7 @@ function measureSessionContext(path5, opts = {}) {
     }
     const size = fstatSync2(fd).size;
     if (size === 0) return { status: "unmeasured", reason: "empty-file" };
-    const readLine = (from, to) => {
-      if (to <= from) return null;
-      const buf = Buffer.alloc(to - from);
-      readSync2(fd, buf, 0, buf.length, from);
-      const line2 = buf.toString("utf8").trim();
-      return line2 ? classifyLine(line2) : null;
-    };
-    let pos = size;
-    let scanned = 0;
-    let lineEnd = size;
-    while (pos > 0) {
-      if (scanned >= maxScan) return { status: "unmeasured", reason: "scan-bound" };
-      const len = Math.min(chunkSize, pos, maxScan - scanned);
-      pos -= len;
-      scanned += len;
-      const buf = Buffer.alloc(len);
-      readSync2(fd, buf, 0, len, pos);
-      for (let i = buf.lastIndexOf(10); i >= 0; i = i > 0 ? buf.lastIndexOf(10, i - 1) : -1) {
-        const nl = pos + i;
-        const v2 = readLine(nl + 1, lineEnd);
-        if (v2) return v2;
-        lineEnd = nl;
-      }
-    }
-    const first = readLine(0, lineEnd);
-    if (first) return first;
-    return { status: "unmeasured", reason: "no-qualifying-record" };
+    return body(fd, size);
   } catch (err) {
     return { status: "unmeasured", reason: `error (${err?.message ?? "unknown"})` };
   } finally {
@@ -76779,6 +76759,65 @@ function measureSessionContext(path5, opts = {}) {
       }
     }
   }
+}
+function scanLinesBackward(fd, size, opts, visit) {
+  const maxScan = opts.maxScanBytes ?? DEFAULT_SESSION_SCAN_BYTES;
+  const chunkSize = Math.max(1, opts.chunkBytes ?? DEFAULT_CHUNK_BYTES);
+  const readLine = (from, to) => {
+    if (to <= from) return false;
+    const buf = Buffer.alloc(to - from);
+    readSync2(fd, buf, 0, buf.length, from);
+    const line2 = buf.toString("utf8").trim();
+    return line2 ? visit(line2) : false;
+  };
+  let pos = size;
+  let scanned = 0;
+  let lineEnd = size;
+  while (pos > 0) {
+    if (scanned >= maxScan) return "scan-bound";
+    const len = Math.min(chunkSize, pos, maxScan - scanned);
+    pos -= len;
+    scanned += len;
+    const buf = Buffer.alloc(len);
+    readSync2(fd, buf, 0, len, pos);
+    for (let i = buf.lastIndexOf(10); i >= 0; i = i > 0 ? buf.lastIndexOf(10, i - 1) : -1) {
+      const nl = pos + i;
+      if (readLine(nl + 1, lineEnd)) return "stopped";
+      lineEnd = nl;
+    }
+  }
+  return readLine(0, lineEnd) ? "stopped" : "start-of-file";
+}
+function measureSessionContext(path5, opts = {}) {
+  return withSessionFile(path5, (fd, size) => {
+    let found = null;
+    const end = scanLinesBackward(fd, size, opts, (line2) => {
+      found = classifyLine(line2);
+      return found !== null;
+    });
+    if (end === "scan-bound") return { status: "unmeasured", reason: "scan-bound" };
+    return found ?? { status: "unmeasured", reason: "no-qualifying-record" };
+  });
+}
+function measureSessionContextAtOrAfter(path5, sinceIso, opts = {}) {
+  const sinceMs = typeof sinceIso === "string" ? Date.parse(sinceIso) : NaN;
+  if (!Number.isFinite(sinceMs)) return { status: "unmeasured", reason: "invalid-since" };
+  return withSessionFile(path5, (fd, size) => {
+    let earliest = null;
+    const end = scanLinesBackward(fd, size, opts, (line2) => {
+      const r = parseRecord(line2, false);
+      if (!r) return false;
+      const v2 = turnVerdict(r);
+      if (!v2 || v2.timestamp === void 0) return false;
+      const at2 = Date.parse(v2.timestamp);
+      if (!Number.isFinite(at2)) return false;
+      if (at2 < sinceMs) return true;
+      earliest = v2;
+      return false;
+    });
+    if (end === "scan-bound") return { status: "unmeasured", reason: "scan-bound" };
+    return earliest ?? { status: "unmeasured", reason: "no-qualifying-record" };
+  });
 }
 
 // src/cli/commands/session.ts
@@ -76804,7 +76843,7 @@ function skipNoteText(opts) {
 }
 function registerSessionCommands(program3) {
   const session = program3.command("session").description(
-    "Worker-side session-resume accessors (B-1527): the context-ceiling guard and its ticket note."
+    "Worker-side session accessors (B-1527, B-1528): the context-ceiling guard, its ticket note, and the context read."
   );
   session.command("resume-guard").description(
     `Measure a prior session file's context in tokens and compare it with the run's ceiling. Prints "resume" or "skip <tokens> <ceiling> <source>"; always exits 0.`
@@ -76831,6 +76870,24 @@ function registerSessionCommands(program3) {
       );
       console.log("resume");
     }
+    process.exit(0);
+  });
+  session.command("context").description(
+    'B-1528: print one JSON line {"exit": <result>, "entry": <result>|null} for a session file \u2014 the exit read (last main turn) and, with --since, the entry read (first main turn at or after it). Read-only; always exits 0.'
+  ).argument("<file>", "Path to the session JSONL").option("--since <iso>", "ISO-8601 instant for the entry read").action((file, opts) => {
+    let line2;
+    try {
+      const exit = measureSessionContext(file);
+      const entry = opts.since !== void 0 ? measureSessionContextAtOrAfter(file, opts.since) : null;
+      line2 = JSON.stringify({ exit, entry });
+    } catch (err) {
+      const reason = `error (${err?.message ?? "unknown"})`;
+      line2 = JSON.stringify({
+        exit: { status: "unmeasured", reason },
+        entry: opts.since !== void 0 ? { status: "unmeasured", reason } : null
+      });
+    }
+    console.log(line2);
     process.exit(0);
   });
   session.command("skip-note").description("Post the one ticket comment that says a session resume was skipped (best effort; exits 0).").requiredOption("--ticket <id>", "Ticket (B-123)").requiredOption("--tokens <n>", "Measured context tokens").requiredOption("--ceiling <n>", "Ceiling tokens").option("--source <source>", "default | run-override", "default").option("--path <kind>", "same-conduction | cross-conduction", "same-conduction").action(
@@ -77460,7 +77517,9 @@ function registerAgentCommands(program3) {
 }
 
 // src/cli/commands/leg-cost.ts
-import { readFileSync as readFileSync19, writeFileSync as writeFileSync12 } from "node:fs";
+import { readFileSync as readFileSync19, writeFileSync as writeFileSync12, readdirSync as readdirSync3, statSync as statSync2 } from "node:fs";
+import { homedir as homedir10 } from "node:os";
+import { join as join23 } from "node:path";
 import { createHash as createHash9 } from "node:crypto";
 
 // src/tools/leg-cost-record.ts
@@ -77473,6 +77532,10 @@ function isRuntimeColumnError(err) {
 var REFUSAL_COLS = ["refusal_kind", "refusal_resets_at"];
 function isRefusalColumnError(err) {
   return isNamedColumnError(err, REFUSAL_COLS);
+}
+var CONTEXT_COLS = ["context_entry_tokens", "context_exit_tokens"];
+function isContextColumnError(err) {
+  return isNamedColumnError(err, CONTEXT_COLS);
 }
 function isNamedColumnError(err, cols) {
   if (!err) return false;
@@ -77550,6 +77613,7 @@ async function recordLegCost(client, args) {
       cost_regime: args.cost_regime ?? null
     };
     let refusalFields = args.refusal_kind ? { refusal_kind: args.refusal_kind, refusal_resets_at: args.refusal_resets_at ?? null } : {};
+    let contextFields = args.context_entry_tokens != null || args.context_exit_tokens != null ? { context_entry_tokens: args.context_entry_tokens ?? null, context_exit_tokens: args.context_exit_tokens ?? null } : {};
     let withRuntime = true;
     if (args.id) {
       const { data: prior, error: readError } = await client.from("conduction_leg_costs").select("input_tokens, output_tokens, cache_read_input_tokens, total_cost_usd, is_error").eq("id", args.id).maybeSingle();
@@ -77561,8 +77625,8 @@ async function recordLegCost(client, args) {
       }
     }
     const write = (payload2) => args.id ? client.from("conduction_leg_costs").upsert(payload2, { onConflict: "id", ignoreDuplicates: true }) : client.from("conduction_leg_costs").insert(payload2);
-    let { error: error2 } = await write({ ...row, ...runtimeFields, ...refusalFields });
-    for (let attempt = 0; attempt < 2 && error2; attempt += 1) {
+    let { error: error2 } = await write({ ...row, ...runtimeFields, ...refusalFields, ...contextFields });
+    for (let attempt = 0; attempt < 3 && error2; attempt += 1) {
       if (Object.keys(refusalFields).length > 0 && isRefusalColumnError(error2)) {
         warn2(
           `the leg-cost row was rejected for the B-1149 refusal columns (${errText(error2)}); retrying without refusal_kind/refusal_resets_at \u2014 expected until the web migration is promoted.`
@@ -77573,10 +77637,15 @@ async function recordLegCost(client, args) {
           `the leg-cost row was rejected for the B-1078 runtime columns (${errText(error2)}); retrying without runtime/credential_kind/cost_regime \u2014 expected until the web migration is promoted.`
         );
         withRuntime = false;
+      } else if (Object.keys(contextFields).length > 0 && isContextColumnError(error2)) {
+        warn2(
+          `the leg-cost row was rejected for the B-1528 context columns (${errText(error2)}); retrying without context_entry_tokens/context_exit_tokens \u2014 expected until the web migration is promoted.`
+        );
+        contextFields = {};
       } else {
         break;
       }
-      ({ error: error2 } = await write({ ...row, ...withRuntime ? runtimeFields : {}, ...refusalFields }));
+      ({ error: error2 } = await write({ ...row, ...withRuntime ? runtimeFields : {}, ...refusalFields, ...contextFields }));
     }
     if (error2) {
       warn2(
@@ -77664,6 +77733,43 @@ function resolveAdapterTelemetry(captured, model, facts) {
     return null;
   }
 }
+function locateClaudeTranscript(sessionId, home = process.env.HOME || homedir10()) {
+  try {
+    if (!home || !/^[A-Za-z0-9_-]+$/.test(sessionId)) return null;
+    const root = claudeCodeAdapter.session.root.replace("$HOME", home);
+    const name = `${sessionId}${claudeCodeAdapter.session.extension}`;
+    for (const dir of readdirSync3(root)) {
+      const candidate = join23(root, dir, name);
+      try {
+        if (statSync2(candidate).isFile()) return candidate;
+      } catch {
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+function resolveContextTokens(opts) {
+  const none = { context_entry_tokens: null, context_exit_tokens: null };
+  try {
+    if (opts.runtime !== null && opts.runtime !== DEFAULT_ADAPTER_ID) return none;
+    const file = opts.transcript || (opts.sessionId ? locateClaudeTranscript(opts.sessionId, opts.home) : null);
+    if (!file) return none;
+    const exit = measureSessionContext(file);
+    let entryTokens = null;
+    if (opts.resumed && opts.startedAt) {
+      const entry = measureSessionContextAtOrAfter(file, opts.startedAt);
+      if (entry.status === "measured" && entry.tokens > 0) entryTokens = entry.tokens;
+    }
+    return {
+      context_entry_tokens: entryTokens,
+      context_exit_tokens: exit.status === "measured" && exit.tokens > 0 ? exit.tokens : null
+    };
+  } catch {
+    return none;
+  }
+}
 function registerLegCostCommands(program3) {
   const legCost = program3.command("leg-cost").description(
     "B-916 per-invocation cost capture \u2014 the ONE place container/provision.sh records what each `claude` invocation of a leg cost, and resolves the gate to stamp on it. Capture for DISPLAY only: nothing the conductor decides ever reads these rows."
@@ -77682,7 +77788,7 @@ function registerLegCostCommands(program3) {
   });
   legCost.command("record").description(
     "Record ONE claude invocation's cost from its captured `--output-format json` stdout. Parses the result envelope (keyed on `is_error`, NOT `subtype` \u2014 an errored run still reports subtype 'success'), resolves the cost (the CLI's own total_cost_usd, else the derived figure from the catalog row price or the price table, else 'unknown'), and inserts one conduction_leg_costs row. Always exits 0 and NEVER throws: a missing conduction id, an unparseable capture, an unreachable board or a not-yet-migrated table all degrade to \"nothing recorded\" with one stderr WARNING. The leg is never affected."
-  ).requiredOption("--file <path>", "The file this invocation's stdout was captured to").requiredOption("--gate <gate>", "The gate that was running when the invocation STARTED (see `resolve-gate`)").requiredOption("--leg-key <key>", "The worker-generated key grouping this leg's invocations").option("--model <alias>", "The model alias this invocation actually launched with").option("--invocation-index <n>", "This invocation's 0-based position within the leg").option("--conduction-id <id>", "The conduction to record against; defaults to this worker's HARMONY_CONDUCTION_ID").option("--runtime <id>", "B-1078: override the derived runtime (adapter id)").option("--credential-kind <kind>", "B-1078: override the derived credential kind (a CredentialMode)").option("--cost-regime <regime>", "B-1078: must agree with the credential-derived regime, else ignored with a warning").option("--duration-ms <n>", "B-1149: wall-clock duration of the invocation, measured by the worker (used when the capture carries none \u2014 Codex)").option("--request-usage-file <path>", "Codex rollout JSONL containing request records for this invocation").option("--request-usage-offset <n>", "Byte offset captured before this invocation; defaults to zero").option("--invocation-id <key>", "Stable invocation identity used as the idempotent cost-row UUID").option("--is-error", "Mark an invocation failed when its runtime did not emit a terminal event").option("--ack-file <path>", 'Write "recorded" only after the cost row was stored or an identical retry was confirmed').action(
+  ).requiredOption("--file <path>", "The file this invocation's stdout was captured to").requiredOption("--gate <gate>", "The gate that was running when the invocation STARTED (see `resolve-gate`)").requiredOption("--leg-key <key>", "The worker-generated key grouping this leg's invocations").option("--model <alias>", "The model alias this invocation actually launched with").option("--invocation-index <n>", "This invocation's 0-based position within the leg").option("--conduction-id <id>", "The conduction to record against; defaults to this worker's HARMONY_CONDUCTION_ID").option("--runtime <id>", "B-1078: override the derived runtime (adapter id)").option("--credential-kind <kind>", "B-1078: override the derived credential kind (a CredentialMode)").option("--cost-regime <regime>", "B-1078: must agree with the credential-derived regime, else ignored with a warning").option("--duration-ms <n>", "B-1149: wall-clock duration of the invocation, measured by the worker (used when the capture carries none \u2014 Codex)").option("--request-usage-file <path>", "Codex rollout JSONL containing request records for this invocation").option("--request-usage-offset <n>", "Byte offset captured before this invocation; defaults to zero").option("--invocation-id <key>", "Stable invocation identity used as the idempotent cost-row UUID").option("--is-error", "Mark an invocation failed when its runtime did not emit a terminal event").option("--ack-file <path>", 'Write "recorded" only after the cost row was stored or an identical retry was confirmed').option("--resumed", "B-1528: this invocation was launched with --resume (records the entry context size)").option("--started-at <iso>", "B-1528: ISO-8601 UTC instant the invocation started (the entry read starts here)").option("--transcript <path>", "B-1528: the Claude session transcript; defaults to $HOME/.claude/projects/*/<session_id>.jsonl").action(
     async (opts) => {
       const conductionId = opts.conductionId ?? getConductionId();
       if (!conductionId) {
@@ -77733,6 +77839,13 @@ function registerLegCostCommands(program3) {
       const refusal = adapterRec ? adapterRec.refusal ?? null : parseClaudeRefusal(captured);
       const workerDuration = Number(opts.durationMs);
       const durationMs = opts.durationMs !== void 0 && Number.isFinite(workerDuration) && workerDuration >= 0 ? Math.round(workerDuration) : null;
+      const contextSize = adapterRec || facts.runtime === "codex" ? { context_entry_tokens: null, context_exit_tokens: null } : resolveContextTokens({
+        runtime: facts.runtime,
+        sessionId: parsed?.session_id ?? null,
+        resumed: Boolean(opts.resumed),
+        startedAt: opts.startedAt,
+        transcript: opts.transcript
+      });
       const recorded = await recordLegCost(client, {
         id: opts.invocationId ? stableInvocationUuid(opts.invocationId) : void 0,
         conduction_id: conductionId,
@@ -77760,7 +77873,9 @@ function registerLegCostCommands(program3) {
         credential_kind: facts.credential_kind,
         cost_regime: facts.cost_regime,
         refusal_kind: refusal?.kind ?? null,
-        refusal_resets_at: refusal?.resets_at ?? null
+        refusal_resets_at: refusal?.resets_at ?? null,
+        context_entry_tokens: contextSize.context_entry_tokens,
+        context_exit_tokens: contextSize.context_exit_tokens
       });
       if (opts.ackFile) {
         try {
