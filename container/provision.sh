@@ -770,7 +770,7 @@ case "$MODE" in
       AGENT_ARGV=()
       argv_file="$(mktemp)"
       if ! node "$PLUGIN_DIR/dist/bin/harmony.js" agent argv \
-        --plugin-dir "$PLUGIN_DIR" --prompt "$PROMPT" ${resume_args[@]+"${resume_args[@]}"} ${model_args[@]+"${model_args[@]}"} ${CODEX_PROVIDER_ARGS[@]+"${CODEX_PROVIDER_ARGS[@]}"} \
+        --plugin-dir "$PLUGIN_DIR" --prompt "${INVOCATION_PROMPT:-$PROMPT}" ${resume_args[@]+"${resume_args[@]}"} ${model_args[@]+"${model_args[@]}"} ${CODEX_PROVIDER_ARGS[@]+"${CODEX_PROVIDER_ARGS[@]}"} \
         -- ${EXTRA_HEADLESS_FLAGS_BASE[@]+"${EXTRA_HEADLESS_FLAGS_BASE[@]}"} >"$argv_file"; then
         rm -f "$argv_file"
         echo "B-1077: \`harmony agent argv\` refused or failed (see stderr above) — no worker launched." >&2
@@ -784,6 +784,56 @@ case "$MODE" in
         echo "B-1077: \`harmony agent argv\` printed no launch command — no worker launched." >&2
         exit 1
       fi
+    }
+
+    # B-1534: which prompt this invocation sends. A launch that RESUMES a session already holding a
+    # current, uncompacted copy of the harmony-conduct skill for the same arguments sends a short
+    # continuation prompt (src/tools/session-injection.ts); every other launch sends $PROMPT unchanged.
+    # Any doubt or failure means the full prompt. INVOCATION_PROMPT is read only by _agent_argv.
+    # $1 = resume | cross-resume | cold | cold-fallback, $2 = the resumed session file (resume only).
+    INVOCATION_PROMPT=""; B1534_KIND=full; B1534_REASON=""; B1534_OFFSET=0
+    _b1534_choose() {
+      local invocation="$1" session_file="${2:-}" out="" kind="" reason="" chosen="" session_label="new"
+      INVOCATION_PROMPT="$PROMPT"; B1534_KIND=full; B1534_REASON=chooser-failed
+      if [ -n "$session_file" ]; then session_label="$(basename "$session_file" .jsonl)"; fi
+      if [ "${AGENT_ID:-claude-code}" != "claude-code" ]; then
+        B1534_REASON=codex-out-of-scope
+      else
+        out="$(node "$PLUGIN_DIR/dist/bin/harmony.js" session prompt-choice --prompt "$PROMPT" --plugin-dir "$PLUGIN_DIR" \
+          --invocation "$invocation" ${session_file:+--session-file "$session_file"} 2>/dev/null)" || true
+        kind="$(printf '%s' "$out" | jq -r '.prompt_kind // empty' 2>/dev/null)" || kind=""
+        reason="$(printf '%s' "$out" | jq -r '.reason // empty' 2>/dev/null)" || reason=""
+        chosen="$(printf '%s' "$out" | jq -r '.prompt // empty' 2>/dev/null)" || chosen=""
+        if { [ "$kind" = full ] || [ "$kind" = continuation ]; } && [ -n "$reason" ] && [ -n "$chosen" ]; then
+          B1534_KIND="$kind"; B1534_REASON="$reason"
+          if [ "$kind" = continuation ]; then INVOCATION_PROMPT="$chosen"; fi
+        fi
+      fi
+      echo "B-1534: prompt=$B1534_KIND reason=$B1534_REASON invocation=$invocation session=$session_label" >&2
+    }
+    # B-1534: after a FULL-prompt invocation, record the injection beside its transcript so the next
+    # resume can send the continuation. Called just before _b916_record_invocation, which deletes the
+    # capture file. $1 = the stdout capture, $2 = the transcript offset before the
+    # invocation (resume) or 0, $3 = the resumed session file (resume only). Never fails the leg.
+    _b1534_record() {
+      [ "$B1534_KIND" = full ] || return 0
+      [ "$B1534_REASON" != codex-out-of-scope ] || return 0
+      local sid="" f="" offset="${2:-0}"
+      sid="$(jq -rR 'fromjson? | .session_id? // empty' <"$1" 2>/dev/null | tail -n 1)" || sid=""
+      case "$sid" in '' | *[!A-Za-z0-9_-]*) sid="" ;; esac
+      if [ -n "$sid" ]; then
+        for f in "$HOME"/.claude/projects/*/"$sid".jsonl; do
+          [ -f "$f" ] && break
+          f=""
+        done
+      fi
+      if [ -z "$sid" ] || [ -z "$f" ]; then
+        echo "B-1534: no session id in this invocation's output; no injection marker written." >&2
+        return 0
+      fi
+      if [ "$f" != "${3:-}" ]; then offset=0; fi
+      node "$PLUGIN_DIR/dist/bin/harmony.js" session record-injection --prompt "$PROMPT" --plugin-dir "$PLUGIN_DIR" \
+        --session-file "$f" --offset "$offset" || true
     }
 
     # B-772: HARMONY_MODEL is the conductor's already-resolved per-gate/per-run/pinned-default model
@@ -1132,6 +1182,14 @@ case "$MODE" in
         # during the (expected-brief) resume-attach window. Dumping stderr verbatim is what keeps an
         # unfamiliar failure visible even though the fallback no longer requires recognizing it.
         echo "B-718: attempting to resume prior session $RESUME_SESSION_ID (run_config.session_resume.enabled=true)." >&2
+        # B-1534: the resumed transcript's size before launch, and the prompt this resume sends.
+        B1534_OFFSET="$(stat -c %s "$RESUME_SESSION_FILE" 2>/dev/null || echo 0)"
+        case "$B1534_OFFSET" in '' | *[!0-9]*) B1534_OFFSET=0 ;; esac
+        if [ -n "$EXTERNAL_RESUME_ID" ] && [ "$RESUME_SESSION_ID" = "$EXTERNAL_RESUME_ID" ]; then
+          _b1534_choose cross-resume "$RESUME_SESSION_FILE"
+        else
+          _b1534_choose resume "$RESUME_SESSION_FILE"
+        fi
         _agent_argv "$RESUME_SESSION_ID"
         RESUME_STDERR_FILE="$(mktemp)"
         RESUME_STDOUT_FILE="$(mktemp)"
@@ -1154,6 +1212,7 @@ case "$MODE" in
         _b720_record_output "$RESUME_STDOUT_FILE" "$RESUME_STDERR_FILE"
         rm -f "$RESUME_STDERR_FILE"
         _b1148_record_thread "$RESUME_STDOUT_FILE"
+        _b1534_record "$RESUME_STDOUT_FILE" "$B1534_OFFSET" "$RESUME_SESSION_FILE" || true
         _b916_record_invocation "$RESUME_STDOUT_FILE" "$RESUME_EXIT" "$B1528_RESUME_STARTED_AT"
         # B-1167: a stopped resume attempt is not a failed attach — no cold fallback, no further iteration.
         if _b1167_stop_requested "$RESUME_EXIT"; then
@@ -1168,6 +1227,7 @@ case "$MODE" in
         fi
         if [ "$RESUME_EXIT" -ne 0 ]; then
           echo "B-718: --resume $RESUME_SESSION_ID failed to attach (exit $RESUME_EXIT; see stderr above) — falling back to a COLD start. Resume was attempted and degraded gracefully; this is expected to be rare — investigate the persisted transcript mount if it recurs." >&2
+          _b1534_choose cold-fallback
           _agent_argv ""
           FALLBACK_STDOUT_FILE="$(mktemp)"
           B1353_REQUEST_FILE=""; B1353_REQUEST_OFFSET=0; INVOCATION_EXIT=0
@@ -1179,6 +1239,7 @@ case "$MODE" in
           _b916_echo_result "$FALLBACK_STDOUT_FILE"
           _b720_record_output "$FALLBACK_STDOUT_FILE"
           _b1148_record_thread "$FALLBACK_STDOUT_FILE"
+          _b1534_record "$FALLBACK_STDOUT_FILE" 0 || true
           _b916_record_invocation "$FALLBACK_STDOUT_FILE" "$INVOCATION_EXIT"
           LEG_EXIT=$INVOCATION_EXIT
           # B-916: before this ticket a nonzero exit here ended the script on the spot, via `set -e`.
@@ -1203,6 +1264,7 @@ case "$MODE" in
         # injected — passed through untouched here, exactly as it always has been. Every iteration
         # PAST the first is ALWAYS a cold start regardless — a model switch is itself a session
         # boundary (this ticket's accepted design), so there is never a `--resume` on iteration 2+.
+        _b1534_choose cold
         _agent_argv ""
         COLD_STDOUT_FILE="$(mktemp)"
         B1353_REQUEST_FILE=""; B1353_REQUEST_OFFSET=0; INVOCATION_EXIT=0
@@ -1214,6 +1276,7 @@ case "$MODE" in
         _b916_echo_result "$COLD_STDOUT_FILE"
         _b720_record_output "$COLD_STDOUT_FILE"
         _b1148_record_thread "$COLD_STDOUT_FILE"
+        _b1534_record "$COLD_STDOUT_FILE" 0 || true
         _b916_record_invocation "$COLD_STDOUT_FILE" "$INVOCATION_EXIT"
         LEG_EXIT=$INVOCATION_EXIT
         # B-916: same preserved-`set -e` exit as the resume-fallback branch above — see its comment

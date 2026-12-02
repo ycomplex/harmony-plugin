@@ -49,6 +49,25 @@ function runBoth(source: { frozen: string; live: string }, name: string, scenari
   return { frozen: go(source.frozen), live: go(source.live) };
 }
 
+// B-1534: the live provision.sh asks `harmony session prompt-choice` which prompt each invocation sends,
+// and may run `harmony session record-injection` after a full one. Both are additions the frozen script
+// predates; they change no other command, argv or environment, so they are dropped from the live trace
+// before the trace-for-trace comparison (the calls themselves are pinned by profile-contract.test.ts).
+const US = String.fromCharCode(0x1f); // the harness's argv separator
+function isB1534Cmd(line: string): boolean {
+  const argv = line.slice(4).split(US);
+  return /^node\b/.test(argv[0] ?? '') && argv[2] === 'session' && (argv[3] === 'prompt-choice' || argv[3] === 'record-injection');
+}
+function withoutB1534(trace: string[]): string[] {
+  const out: string[] = [];
+  let skipping = false;
+  for (const line of trace) {
+    if (line.startsWith('CMD ')) skipping = isB1534Cmd(line);
+    if (!skipping) out.push(line);
+  }
+  return out;
+}
+
 const ENTRY = { frozen: FROZEN_ENTRY, live: LIVE_ENTRY };
 const PROVISION = { frozen: FROZEN_PROVISION, live: LIVE_PROVISION };
 
@@ -135,7 +154,7 @@ describe.skipIf(!CAPABLE)('B-1478: no plugin_source setting = the pre-B-1478 scr
       expect(frozen.status, frozen.stderr).toBe(0);
       expect(commands(frozen.trace).length).toBeGreaterThan(5);
       expect(live.status, live.stderr).toBe(frozen.status);
-      expect(live.trace).toEqual(frozen.trace);
+      expect(withoutB1534(live.trace)).toEqual(frozen.trace);
     });
   }
   it('provision.sh headless: the frozen run reached the agent and the B-1451 git steps', () => {

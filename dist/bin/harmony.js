@@ -3983,8 +3983,8 @@ var require_RealtimeChannel = __commonJS({
       }
       /** @internal */
       _notThisChannelEvent(event, ref) {
-        const { close, error: error2, leave, join: join24 } = constants_1.CHANNEL_EVENTS;
-        const events2 = [close, error2, leave, join24];
+        const { close, error: error2, leave, join: join25 } = constants_1.CHANNEL_EVENTS;
+        const events2 = [close, error2, leave, join25];
         return ref && events2.includes(event) && ref !== this.joinPush.ref;
       }
       /** @internal */
@@ -47105,8 +47105,8 @@ function basenameOf(path5) {
   const idx = path5.lastIndexOf("/");
   return idx === -1 ? path5 : path5.slice(idx + 1);
 }
-function tokenizeBasename(basename5) {
-  const spaced = basename5.replace(/([a-zA-Z])([0-9])/g, "$1 $2").replace(/([0-9])([a-zA-Z])/g, "$1 $2").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[-_.]+/g, " ");
+function tokenizeBasename(basename6) {
+  const spaced = basename6.replace(/([a-zA-Z])([0-9])/g, "$1 $2").replace(/([0-9])([a-zA-Z])/g, "$1 $2").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[-_.]+/g, " ");
   return spaced.split(/\s+/).filter((t) => t.length > 0);
 }
 function authBasenameHit(path5) {
@@ -48411,10 +48411,10 @@ function validateSteps(file, extensionPoint, steps, projectRoot, existsSync9) {
 }
 function loadProjectManifest(projectRoot, deps = {}) {
   const existsSync9 = deps.existsSync ?? nodeExistsSync2;
-  const readFileSync23 = deps.readFileSync ?? ((p) => nodeReadFileSync2(p, "utf8"));
+  const readFileSync24 = deps.readFileSync ?? ((p) => nodeReadFileSync2(p, "utf8"));
   const file = nodeJoin2(projectRoot, PROJECT_MANIFEST_RELATIVE_PATH);
   if (!existsSync9(file)) return { kind: "absent" };
-  const raw = readFileSync23(file);
+  const raw = readFileSync24(file);
   let parsed;
   try {
     parsed = (0, import_yaml.parse)(raw);
@@ -76688,6 +76688,7 @@ function registerModelCommands(program3) {
 import { openSync as openSync4, readSync as readSync2, fstatSync as fstatSync2, closeSync as closeSync4 } from "node:fs";
 var DEFAULT_SESSION_SCAN_BYTES = 64 * 1024 * 1024;
 var DEFAULT_CHUNK_BYTES = 1024 * 1024;
+var UNBOUNDED_SCAN = Number.POSITIVE_INFINITY;
 function finiteNonNeg(v2) {
   return typeof v2 === "number" && Number.isFinite(v2) && v2 >= 0 ? v2 : void 0;
 }
@@ -76737,20 +76738,20 @@ function classifyLine(line2) {
   if (!r) return null;
   return compactVerdict(r) ?? turnVerdict(r);
 }
-function withSessionFile(path5, body) {
+function withSessionFile(path5, fail3, body) {
   let fd;
   try {
     try {
       fd = openSync4(path5, "r");
     } catch (err) {
       const code = err.code;
-      return { status: "unmeasured", reason: code === "ENOENT" ? "missing-file" : `unreadable (${code ?? "error"})` };
+      return fail3(code === "ENOENT" ? "missing-file" : `unreadable (${code ?? "error"})`);
     }
     const size = fstatSync2(fd).size;
-    if (size === 0) return { status: "unmeasured", reason: "empty-file" };
+    if (size === 0) return fail3("empty-file");
     return body(fd, size);
   } catch (err) {
-    return { status: "unmeasured", reason: `error (${err?.message ?? "unknown"})` };
+    return fail3(`error (${err?.message ?? "unknown"})`);
   } finally {
     if (fd !== void 0) {
       try {
@@ -76760,6 +76761,7 @@ function withSessionFile(path5, body) {
     }
   }
 }
+var unmeasured = (reason) => ({ status: "unmeasured", reason });
 function scanLinesBackward(fd, size, opts, visit) {
   const maxScan = opts.maxScanBytes ?? DEFAULT_SESSION_SCAN_BYTES;
   const chunkSize = Math.max(1, opts.chunkBytes ?? DEFAULT_CHUNK_BYTES);
@@ -76789,7 +76791,7 @@ function scanLinesBackward(fd, size, opts, visit) {
   return readLine(0, lineEnd) ? "stopped" : "start-of-file";
 }
 function measureSessionContext(path5, opts = {}) {
-  return withSessionFile(path5, (fd, size) => {
+  return withSessionFile(path5, unmeasured, (fd, size) => {
     let found = null;
     const end = scanLinesBackward(fd, size, opts, (line2) => {
       found = classifyLine(line2);
@@ -76802,7 +76804,7 @@ function measureSessionContext(path5, opts = {}) {
 function measureSessionContextAtOrAfter(path5, sinceIso, opts = {}) {
   const sinceMs = typeof sinceIso === "string" ? Date.parse(sinceIso) : NaN;
   if (!Number.isFinite(sinceMs)) return { status: "unmeasured", reason: "invalid-since" };
-  return withSessionFile(path5, (fd, size) => {
+  return withSessionFile(path5, unmeasured, (fd, size) => {
     let earliest = null;
     const end = scanLinesBackward(fd, size, opts, (line2) => {
       const r = parseRecord(line2, false);
@@ -76818,6 +76820,206 @@ function measureSessionContextAtOrAfter(path5, sinceIso, opts = {}) {
     if (end === "scan-bound") return { status: "unmeasured", reason: "scan-bound" };
     return earliest ?? { status: "unmeasured", reason: "no-qualifying-record" };
   });
+}
+var INJECTION_PREFIX = "Base directory for this skill: ";
+var CONDUCT_SKILL_SUFFIX = "/skills/harmony-conduct";
+function injectionText(r) {
+  if (r.type !== "user" || r.isMeta !== true || r.isSidechain === true) return null;
+  const msg = r.message;
+  if (!msg || typeof msg !== "object") return null;
+  const content = msg.content;
+  let text4;
+  if (typeof content === "string") text4 = content;
+  else if (Array.isArray(content)) {
+    for (const part of content) {
+      if (part && typeof part === "object" && part.type === "text") {
+        const t = part.text;
+        if (typeof t === "string") {
+          text4 = t;
+          break;
+        }
+      }
+    }
+  }
+  if (typeof text4 !== "string" || !text4.startsWith(INJECTION_PREFIX)) return null;
+  const firstLine2 = text4.split("\n", 1)[0].trimEnd();
+  return firstLine2.endsWith(CONDUCT_SKILL_SUFFIX) ? text4 : null;
+}
+function injectionArgs(text4) {
+  const m = /^ARGUMENTS: (.*)$/m.exec(text4);
+  return m ? m[1].trim() : void 0;
+}
+function scanLinesForward(fd, size, start0, opts, visit) {
+  const maxScan = opts.maxScanBytes ?? DEFAULT_SESSION_SCAN_BYTES;
+  const chunkSize = Math.max(1, opts.chunkBytes ?? DEFAULT_CHUNK_BYTES);
+  let pos = start0;
+  let carry = Buffer.alloc(0);
+  while (pos < size) {
+    if (pos - start0 >= maxScan) return "scan-bound";
+    const len = Math.min(chunkSize, size - pos, maxScan - (pos - start0));
+    const buf = Buffer.alloc(len);
+    const n = readSync2(fd, buf, 0, len, pos);
+    if (n <= 0) break;
+    pos += n;
+    const data = carry.length ? Buffer.concat([carry, buf.subarray(0, n)]) : buf.subarray(0, n);
+    let start = 0;
+    for (let nl = data.indexOf(10, start); nl >= 0; nl = data.indexOf(10, start)) {
+      visit(data.subarray(start, nl));
+      start = nl + 1;
+    }
+    carry = Buffer.from(data.subarray(start));
+  }
+  if (carry.length) visit(carry);
+  return "end-of-file";
+}
+var unreadable = (reason) => ({ status: "unreadable", reason });
+function scanSessionSince(path5, offset, opts = {}) {
+  const start0 = Number.isFinite(offset) && offset > 0 ? Math.floor(offset) : 0;
+  return withSessionFile(path5, unreadable, (fd, size) => {
+    if (start0 > size) return unreadable("offset-past-end");
+    let injections = 0;
+    let compactedAfterInjection = false;
+    let lastInjectionArgs;
+    const end = scanLinesForward(fd, size, start0, opts, (bytes) => {
+      const line2 = bytes.toString("utf8").trim();
+      if (!line2) return;
+      if (!line2.includes("compact_boundary") && !line2.includes(INJECTION_PREFIX)) return;
+      let rec;
+      try {
+        rec = JSON.parse(line2);
+      } catch {
+        return;
+      }
+      if (!rec || typeof rec !== "object") return;
+      const r = rec;
+      if (r.type === "system" && r.subtype === "compact_boundary") {
+        if (injections > 0) compactedAfterInjection = true;
+        return;
+      }
+      const text4 = injectionText(r);
+      if (text4 !== null) {
+        injections += 1;
+        lastInjectionArgs = injectionArgs(text4) ?? lastInjectionArgs;
+      }
+    });
+    if (end === "scan-bound") return unreadable("scan-bound");
+    const out = { status: "ok", injections, compactedAfterInjection };
+    if (lastInjectionArgs !== void 0) out.lastInjectionArgs = lastInjectionArgs;
+    return out;
+  });
+}
+function countConductInjections(path5, opts = {}) {
+  return scanSessionSince(path5, 0, opts);
+}
+
+// src/tools/session-injection.ts
+import { createHash as createHash9 } from "node:crypto";
+import { readFileSync as readFileSync17, writeFileSync as writeFileSync10, renameSync as renameSync6 } from "node:fs";
+import { basename as basename5, dirname as dirname13, join as join21 } from "node:path";
+var realFs = {
+  readFileSync: (p) => readFileSync17(p),
+  writeFileSync: (p, d) => writeFileSync10(p, d),
+  renameSync: (a3, b) => renameSync6(a3, b)
+};
+var CONDUCT_PROMPT_RE = /^\/harmony-plugin:harmony-conduct\s+(\S.*)$/s;
+function parseConductArgs(prompt) {
+  if (typeof prompt !== "string") return null;
+  const m = CONDUCT_PROMPT_RE.exec(prompt.trim());
+  if (!m) return null;
+  const args = m[1].trim();
+  return args ? args : null;
+}
+function continuationPrompt(args, pluginVersion2) {
+  return `Continue /harmony-plugin:harmony-conduct with ARGUMENTS: ${args}. This is a new leg of that run. The harmony-conduct instructions already in this session (plugin ${pluginVersion2}, loaded with these exact arguments, not compacted since) apply in full and unchanged. Do not invoke the harmony-conduct skill again through the Skill tool: its instructions are already loaded. Start again at the skill's \xA70 and \xA71: write this leg's conduct breadcrumb, parse ARGUMENTS as \xA71a requires, call get_project and get_task fresh, and treat every ticket state, brief or pause you remember from earlier in this session as stale until re-read.`;
+}
+function markerPath(sessionFile) {
+  const id = basename5(sessionFile).replace(/\.jsonl$/, "");
+  return join21(dirname13(sessionFile), `${id}.harmony-injection.json`);
+}
+function pluginVersionOf(pluginDir, fs3) {
+  const raw = JSON.parse(fs3.readFileSync(join21(pluginDir, ".claude-plugin", "plugin.json")).toString("utf8"));
+  if (typeof raw.version !== "string" || !raw.version) throw new Error("plugin.json has no version");
+  return raw.version;
+}
+function skillSha256(pluginDir, fs3) {
+  return createHash9("sha256").update(fs3.readFileSync(join21(pluginDir, "skills", "harmony-conduct", "SKILL.md"))).digest("hex");
+}
+function readMarker(path5, fs3) {
+  let raw;
+  try {
+    raw = fs3.readFileSync(path5);
+  } catch (err) {
+    return err?.code === "ENOENT" ? "missing" : "unreadable";
+  }
+  let m;
+  try {
+    m = JSON.parse(raw.toString("utf8"));
+  } catch {
+    return "unreadable";
+  }
+  if (!m || typeof m !== "object") return "unreadable";
+  const r = m;
+  if (r.v !== 1 || typeof r.plugin_version !== "string" || typeof r.skill_sha256 !== "string" || typeof r.plugin_dir !== "string" || typeof r.args !== "string" || typeof r.injected_at !== "string" || typeof r.transcript_offset !== "number" || !Number.isInteger(r.transcript_offset) || r.transcript_offset < 0) {
+    return "unreadable";
+  }
+  return r;
+}
+function choosePrompt(input, fs3 = realFs) {
+  const original = input?.prompt;
+  const full = (reason) => ({ prompt_kind: "full", reason, prompt: original });
+  try {
+    const { prompt, pluginDir, sessionFile, invocation } = input;
+    if (invocation === "cold") return full("new-session");
+    if (invocation === "cold-fallback") return full("cold-fallback");
+    if (invocation !== "resume" && invocation !== "cross-resume") return full("unknown-invocation");
+    const args = parseConductArgs(prompt);
+    if (args === null) return full("not-a-conduct-prompt");
+    if (!sessionFile) return full("no-marker");
+    const marker = readMarker(markerPath(sessionFile), fs3);
+    if (marker === "missing") return full("no-marker");
+    if (marker === "unreadable") return full("marker-unreadable");
+    const version5 = pluginVersionOf(pluginDir, fs3);
+    if (marker.plugin_version !== version5) return full("plugin-version-changed");
+    if (marker.skill_sha256 !== skillSha256(pluginDir, fs3)) return full("skill-text-changed");
+    if (marker.plugin_dir !== pluginDir) return full("plugin-dir-changed");
+    if (marker.args !== args) return full("arguments-changed");
+    const scan = scanSessionSince(sessionFile, marker.transcript_offset);
+    if (scan.status !== "ok") return full("transcript-unreadable");
+    if (scan.injections === 0) return full("injection-not-found");
+    if (scan.compactedAfterInjection) return full("compacted-since-injection");
+    return {
+      prompt_kind: "continuation",
+      reason: "resumed-session-holds-current-instructions",
+      prompt: continuationPrompt(args, version5)
+    };
+  } catch {
+    return full("chooser-failed");
+  }
+}
+function recordInjection(input, fs3 = realFs, now = () => /* @__PURE__ */ new Date()) {
+  try {
+    const args = parseConductArgs(input.prompt);
+    if (args === null) return { ok: false, error: "not a conduct prompt" };
+    if (!input.sessionFile) return { ok: false, error: "no session file" };
+    const offset = Number(input.transcriptOffset);
+    if (!Number.isInteger(offset) || offset < 0) return { ok: false, error: `invalid offset ${input.transcriptOffset}` };
+    const marker = {
+      v: 1,
+      plugin_version: pluginVersionOf(input.pluginDir, fs3),
+      skill_sha256: skillSha256(input.pluginDir, fs3),
+      plugin_dir: input.pluginDir,
+      args,
+      injected_at: now().toISOString(),
+      transcript_offset: offset
+    };
+    const target = markerPath(input.sessionFile);
+    const tmp = `${target}.tmp-${process.pid}`;
+    fs3.writeFileSync(tmp, JSON.stringify(marker) + "\n");
+    fs3.renameSync(tmp, target);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err?.message ?? "unknown" };
+  }
 }
 
 // src/cli/commands/session.ts
@@ -76917,6 +77119,57 @@ function registerSessionCommands(program3) {
       process.exit(0);
     }
   );
+  session.command("prompt-choice").description(
+    "B-1534: print one JSON line {prompt_kind, reason, prompt} \u2014 the prompt this invocation sends. Any failure prints the full prompt with reason chooser-failed; always exits 0."
+  ).requiredOption("--prompt <p>", "The full conduct prompt").requiredOption("--plugin-dir <d>", "The plugin directory the agent loads").requiredOption("--invocation <kind>", "resume | cross-resume | cold | cold-fallback").option("--session-file <f>", "The resumed session JSONL").action((opts) => {
+    let line2;
+    try {
+      line2 = JSON.stringify(
+        choosePrompt({
+          prompt: opts.prompt,
+          pluginDir: opts.pluginDir,
+          invocation: opts.invocation,
+          sessionFile: opts.sessionFile || void 0
+        })
+      );
+    } catch {
+      line2 = JSON.stringify({ prompt_kind: "full", reason: "chooser-failed", prompt: opts.prompt });
+    }
+    console.log(line2);
+    process.exit(0);
+  });
+  session.command("record-injection").description("B-1534: write the injection marker beside a session transcript after a full prompt. Always exits 0.").requiredOption("--prompt <p>", "The full conduct prompt the invocation sent").requiredOption("--plugin-dir <d>", "The plugin directory the agent loaded").requiredOption("--session-file <f>", "The session JSONL").requiredOption("--offset <n>", "Transcript byte size before the invocation").action((opts) => {
+    let error2;
+    try {
+      const r = recordInjection({
+        prompt: opts.prompt,
+        pluginDir: opts.pluginDir,
+        sessionFile: opts.sessionFile,
+        transcriptOffset: Number(opts.offset)
+      });
+      if (!r.ok) error2 = r.error ?? "unknown";
+    } catch (err) {
+      error2 = err?.message ?? "unknown";
+    }
+    if (error2 !== void 0) {
+      process.stderr.write(
+        `B-1534: could not write the injection marker (${error2}); the next resume re-sends the full skill.
+`
+      );
+    }
+    process.exit(0);
+  });
+  session.command("injections").description("B-1534: count the harmony-conduct injections in a session file. Read-only; always exits 0.").argument("<file>", "Path to the session JSONL").action((file) => {
+    let line2;
+    try {
+      const r = countConductInjections(file, { maxScanBytes: UNBOUNDED_SCAN });
+      line2 = r.status === "ok" ? `injections=${r.injections} compacted_after_injection=${r.compactedAfterInjection}` : `unreadable ${r.reason}`;
+    } catch (err) {
+      line2 = `unreadable error (${err?.message ?? "unknown"})`;
+    }
+    console.log(line2);
+    process.exit(0);
+  });
 }
 
 // src/agents/launch-routing.ts
@@ -76944,7 +77197,7 @@ function encodeNulArgv(argv) {
 }
 
 // src/cli/commands/agent.ts
-import { existsSync as existsSync8, mkdirSync as mkdirSync9, readFileSync as readFileSync18, renameSync as renameSync6, writeFileSync as writeFileSync11 } from "node:fs";
+import { existsSync as existsSync8, mkdirSync as mkdirSync9, readFileSync as readFileSync19, renameSync as renameSync7, writeFileSync as writeFileSync12 } from "node:fs";
 
 // src/agents/codex-provision.ts
 import {
@@ -76955,16 +77208,16 @@ import {
   existsSync as existsSync7,
   lstatSync as lstatSync2,
   mkdirSync as mkdirSync8,
-  readFileSync as readFileSync17,
+  readFileSync as readFileSync18,
   readdirSync as readdirSync2,
   readlinkSync as readlinkSync2,
   statSync,
   symlinkSync,
   unlinkSync as unlinkSync3,
-  writeFileSync as writeFileSync10,
+  writeFileSync as writeFileSync11,
   appendFileSync
 } from "node:fs";
-import { join as join21, resolve as resolve10 } from "node:path";
+import { join as join22, resolve as resolve10 } from "node:path";
 
 // src/agents/hooks.ts
 var HARMONY_HOOKS = {
@@ -77096,31 +77349,31 @@ function collectInstructionSources(input) {
   const ws = resolve10(input.workspaceDir);
   const plugin = resolve10(input.pluginDir);
   const candidates = [
-    { label: "workspace/CLAUDE.md", path: join21(ws, "CLAUDE.md") },
-    { label: "plugin/CLAUDE.md", path: join21(plugin, "CLAUDE.md") },
-    { label: "web/CLAUDE.md", path: join21(ws, "web", "CLAUDE.md") }
+    { label: "workspace/CLAUDE.md", path: join22(ws, "CLAUDE.md") },
+    { label: "plugin/CLAUDE.md", path: join22(plugin, "CLAUDE.md") },
+    { label: "web/CLAUDE.md", path: join22(ws, "web", "CLAUDE.md") }
   ];
   for (const p of input.extraRepoPaths ?? []) {
     const abs = resolve10(p);
-    candidates.push({ label: `${abs.replace(/^\/+/, "")}/CLAUDE.md`, path: join21(abs, "CLAUDE.md") });
+    candidates.push({ label: `${abs.replace(/^\/+/, "")}/CLAUDE.md`, path: join22(abs, "CLAUDE.md") });
   }
   const seen = /* @__PURE__ */ new Set();
   const out = [];
   for (const c of candidates) {
     if (seen.has(c.path) || !isFile(c.path)) continue;
     seen.add(c.path);
-    out.push({ label: c.label, content: readFileSync17(c.path, "utf8") });
+    out.push({ label: c.label, content: readFileSync18(c.path, "utf8") });
   }
   return out;
 }
 function collectSkillCapabilities(pluginDir) {
-  const root = join21(resolve10(pluginDir), "skills");
+  const root = join22(resolve10(pluginDir), "skills");
   if (!existsSync7(root)) return [];
   const out = [];
   for (const name of readdirSync2(root).sort()) {
-    const file = join21(root, name, "SKILL.md");
+    const file = join22(root, name, "SKILL.md");
     if (!isFile(file)) continue;
-    const value = capabilitiesFromSkillMd(readFileSync17(file, "utf8"));
+    const value = capabilitiesFromSkillMd(readFileSync18(file, "utf8"));
     if (value === void 0) continue;
     const parsed = parseCapabilities(value);
     if (!parsed.ok) throw new Error(`skills/${name}/SKILL.md capabilities: ${parsed.problems.join("; ")}`);
@@ -77135,21 +77388,21 @@ function codexOverlayFor(pluginDir) {
 ${rules}` : CODEX_WORKER_OVERLAY;
 }
 function excludeFromGit(workspaceDir, entries) {
-  const gitDir = join21(workspaceDir, ".git");
+  const gitDir = join22(workspaceDir, ".git");
   if (!existsSync7(gitDir)) return;
-  const infoDir = join21(gitDir, "info");
+  const infoDir = join22(gitDir, "info");
   mkdirSync8(infoDir, { recursive: true });
-  const excludePath = join21(infoDir, "exclude");
-  const current = existsSync7(excludePath) ? readFileSync17(excludePath, "utf8") : "";
+  const excludePath = join22(infoDir, "exclude");
+  const current = existsSync7(excludePath) ? readFileSync18(excludePath, "utf8") : "";
   const have = new Set(current.split("\n"));
   const missing3 = entries.filter((e) => !have.has(e));
   if (missing3.length) appendFileSync(excludePath, (current === "" || current.endsWith("\n") ? "" : "\n") + missing3.join("\n") + "\n");
 }
 function linkSkills(workspaceDir, pluginDir) {
-  const link = join21(workspaceDir, CODEX_SKILLS_LINK);
-  const target = join21(resolve10(pluginDir), "skills");
+  const link = join22(workspaceDir, CODEX_SKILLS_LINK);
+  const target = join22(resolve10(pluginDir), "skills");
   if (!existsSync7(target)) throw new Error(`skills directory not found at ${target}`);
-  mkdirSync8(join21(workspaceDir, ".agents"), { recursive: true });
+  mkdirSync8(join22(workspaceDir, ".agents"), { recursive: true });
   let st2;
   try {
     st2 = lstatSync2(link);
@@ -77168,7 +77421,7 @@ function installAuth(authFile, codexHome) {
   if (!isFile(authFile)) {
     throw new Error(`the Codex login-cache file is missing at ${authFile} (HARMONY_CODEX_AUTH_FILE) \u2014 mount it, see container/README.md "Codex credential runbook"`);
   }
-  const dest = join21(codexHome, CODEX_AUTH_FILE_NAME);
+  const dest = join22(codexHome, CODEX_AUTH_FILE_NAME);
   if (resolve10(authFile) !== resolve10(dest)) {
     copyFileSync(authFile, dest);
   }
@@ -77207,19 +77460,19 @@ function provisionCodex(input) {
   const agentsMd = renderCodexAgentsMd(sources, codexOverlayFor(input.pluginDir));
   const problems = verifyCodexAgentsMd(agentsMd, sources);
   if (problems.length) throw new Error(`AGENTS.md preflight failed: ${problems.join("; ")}`);
-  const agentsMdPath = join21(workspaceDir, "AGENTS.md");
-  if (existsSync7(agentsMdPath) && !readFileSync17(agentsMdPath, "utf8").startsWith(GENERATED_AGENTS_HEADER)) {
+  const agentsMdPath = join22(workspaceDir, "AGENTS.md");
+  if (existsSync7(agentsMdPath) && !readFileSync18(agentsMdPath, "utf8").startsWith(GENERATED_AGENTS_HEADER)) {
     throw new Error(`${agentsMdPath} exists and is not a generated file \u2014 refusing to overwrite a repository's own AGENTS.md`);
   }
   preflightHookScripts(resolve10(input.pluginDir));
   mkdirSync8(codexHome, { recursive: true });
   const config2 = renderCodexConfig(HARMONY_MCP_CONNECTION, { pluginRoot: resolve10(input.pluginDir) });
-  const configPath = join21(codexHome, config2.fileName);
-  writeFileSync10(configPath, config2.content, { mode: 420 });
+  const configPath = join22(codexHome, config2.fileName);
+  writeFileSync11(configPath, config2.content, { mode: 420 });
   const hooks = renderCodexHooks(resolve10(input.pluginDir));
-  const hooksPath = join21(codexHome, hooks.fileName);
-  writeFileSync10(hooksPath, hooks.content, { mode: 420 });
-  writeFileSync10(agentsMdPath, agentsMd);
+  const hooksPath = join22(codexHome, hooks.fileName);
+  writeFileSync11(hooksPath, hooks.content, { mode: 420 });
+  writeFileSync11(agentsMdPath, agentsMd);
   const skillsLink = linkSkills(workspaceDir, input.pluginDir);
   excludeFromGit(workspaceDir, ["AGENTS.md", ".agents/"]);
   const authInstalledAt = input.authFile === void 0 ? null : installAuth(input.authFile, codexHome);
@@ -77241,14 +77494,14 @@ function renderCodexProviderConfig(input) {
     provider: input.provider,
     contextWindowTokens: input.contextWindowTokens ?? null
   });
-  const configPath = join21(codexHome, config2.fileName);
-  writeFileSync10(configPath, config2.content, { mode: 420 });
+  const configPath = join22(codexHome, config2.fileName);
+  writeFileSync11(configPath, config2.content, { mode: 420 });
   return configPath;
 }
 
 // src/cli/commands/agent.ts
 import { homedir as homedir9 } from "node:os";
-import { join as join22 } from "node:path";
+import { join as join23 } from "node:path";
 function figmaMcpConfigArg(env2, exists) {
   const path5 = env2.HARMONY_FIGMA_MCP_CONFIG;
   return path5 && exists(path5) ? { mcpConfigPath: path5 } : {};
@@ -77367,8 +77620,8 @@ function registerAgentCommands(program3) {
       console.error(`harmony agent render: ${adapter.displayName} needs no rendered runtime config.`);
       return;
     }
-    const codexHome = opts.codexHome || process.env.CODEX_HOME || join22(homedir9(), ".codex");
-    const authFile = process.env.HARMONY_CODEX_TOKEN_ONLY === "1" && (process.env.HARMONY_CODEX_PROVIDER ?? "openai") === "openai" ? join22(codexHome, "auth.json") : process.env[CODEX_AUTH_FILE_ENV];
+    const codexHome = opts.codexHome || process.env.CODEX_HOME || join23(homedir9(), ".codex");
+    const authFile = process.env.HARMONY_CODEX_TOKEN_ONLY === "1" && (process.env.HARMONY_CODEX_PROVIDER ?? "openai") === "openai" ? join23(codexHome, "auth.json") : process.env[CODEX_AUTH_FILE_ENV];
     const providerKeyLeg = !authFile && (() => {
       const v2 = resolveCodexCredential(process.env);
       return v2.ok && v2.credential === "api-key";
@@ -77449,7 +77702,7 @@ function registerAgentCommands(program3) {
     try {
       const path5 = renderCodexProviderConfig({
         pluginDir: opts.pluginDir,
-        codexHome: opts.codexHome || process.env.CODEX_HOME || join22(homedir9(), ".codex"),
+        codexHome: opts.codexHome || process.env.CODEX_HOME || join23(homedir9(), ".codex"),
         provider: provider2,
         contextWindowTokens: window2
       });
@@ -77465,7 +77718,7 @@ function registerAgentCommands(program3) {
   ).argument("<stdout-file>").action((file) => {
     let text4 = "";
     try {
-      text4 = readFileSync18(file, "utf8");
+      text4 = readFileSync19(file, "utf8");
     } catch {
       process.exit(1);
     }
@@ -77479,7 +77732,7 @@ function registerAgentCommands(program3) {
   ).requiredOption("--dir <dir>", "The conduction's Codex sessions folder").requiredOption("--stdout-file <file>", "The codex invocation's stdout capture").option("--model <model>", "The model the invocation ran on").action((opts) => {
     let text4 = "";
     try {
-      text4 = readFileSync18(opts.stdoutFile, "utf8");
+      text4 = readFileSync19(opts.stdoutFile, "utf8");
     } catch {
       process.exit(1);
     }
@@ -77487,11 +77740,11 @@ function registerAgentCommands(program3) {
     if (!id) process.exit(1);
     try {
       mkdirSync9(opts.dir, { recursive: true });
-      const target = join22(opts.dir, CODEX_THREAD_FILE_NAME);
+      const target = join23(opts.dir, CODEX_THREAD_FILE_NAME);
       const tmp = `${target}.tmp-${process.pid}`;
-      writeFileSync11(tmp, `${JSON.stringify(buildCodexThreadRecord(id, opts.model))}
+      writeFileSync12(tmp, `${JSON.stringify(buildCodexThreadRecord(id, opts.model))}
 `);
-      renameSync6(tmp, target);
+      renameSync7(tmp, target);
     } catch (err) {
       console.error(`harmony agent write-thread: WARNING \u2014 ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);
@@ -77505,7 +77758,7 @@ function registerAgentCommands(program3) {
     if (!existsSync8(file)) process.exit(1);
     let text4 = "";
     try {
-      text4 = readFileSync18(file, "utf8");
+      text4 = readFileSync19(file, "utf8");
     } catch {
       process.exit(1);
     }
@@ -77517,10 +77770,10 @@ function registerAgentCommands(program3) {
 }
 
 // src/cli/commands/leg-cost.ts
-import { readFileSync as readFileSync19, writeFileSync as writeFileSync12, readdirSync as readdirSync3, statSync as statSync2 } from "node:fs";
+import { readFileSync as readFileSync20, writeFileSync as writeFileSync13, readdirSync as readdirSync3, statSync as statSync2 } from "node:fs";
 import { homedir as homedir10 } from "node:os";
-import { join as join23 } from "node:path";
-import { createHash as createHash9 } from "node:crypto";
+import { join as join24 } from "node:path";
+import { createHash as createHash10 } from "node:crypto";
 
 // src/tools/leg-cost-record.ts
 var LEG_COST_COLS = "id, conduction_id, task_id, leg_key, gate, model, invocation_index, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, cache_creation_1h_input_tokens, cache_creation_5m_input_tokens, thinking_tokens, total_cost_usd, cost_source, num_turns, duration_ms, duration_api_ms, session_id, is_error, service_tier, created_at";
@@ -77739,7 +77992,7 @@ function locateClaudeTranscript(sessionId, home = process.env.HOME || homedir10(
     const root = claudeCodeAdapter.session.root.replace("$HOME", home);
     const name = `${sessionId}${claudeCodeAdapter.session.extension}`;
     for (const dir of readdirSync3(root)) {
-      const candidate = join23(root, dir, name);
+      const candidate = join24(root, dir, name);
       try {
         if (statSync2(candidate).isFile()) return candidate;
       } catch {
@@ -77796,7 +78049,7 @@ function registerLegCostCommands(program3) {
       }
       let captured;
       try {
-        captured = readFileSync19(opts.file, "utf8");
+        captured = readFileSync20(opts.file, "utf8");
       } catch (err) {
         console.error(
           `harmony leg-cost record: WARNING \u2014 could not read the capture file ${opts.file} (${err?.message ?? String(err)}); nothing recorded`
@@ -77819,7 +78072,7 @@ function registerLegCostCommands(program3) {
         let requestSlice = null;
         if (opts.requestUsageFile) {
           try {
-            const bytes = readFileSync19(opts.requestUsageFile);
+            const bytes = readFileSync20(opts.requestUsageFile);
             const offset = Number(opts.requestUsageOffset ?? "0");
             if (Number.isSafeInteger(offset) && offset >= 0 && offset <= bytes.length) {
               requestSlice = bytes.subarray(offset).toString("utf8");
@@ -77879,7 +78132,7 @@ function registerLegCostCommands(program3) {
       });
       if (opts.ackFile) {
         try {
-          writeFileSync12(opts.ackFile, recorded ? "recorded\n" : "not-recorded\n", { mode: 384 });
+          writeFileSync13(opts.ackFile, recorded ? "recorded\n" : "not-recorded\n", { mode: 384 });
         } catch (err) {
           console.error(`harmony leg-cost record: WARNING \u2014 could not write acknowledgement (${err instanceof Error ? err.message : String(err)})`);
         }
@@ -77888,7 +78141,7 @@ function registerLegCostCommands(program3) {
   );
 }
 function stableInvocationUuid(key) {
-  const hex = createHash9("sha256").update(key).digest("hex").slice(0, 32).split("");
+  const hex = createHash10("sha256").update(key).digest("hex").slice(0, 32).split("");
   hex[12] = "8";
   hex[16] = (parseInt(hex[16], 16) & 3 | 8).toString(16);
   const value = hex.join("");
@@ -77896,7 +78149,7 @@ function stableInvocationUuid(key) {
 }
 
 // src/cli/commands/leg-output.ts
-import { readFileSync as readFileSync20 } from "node:fs";
+import { readFileSync as readFileSync21 } from "node:fs";
 
 // src/tools/leg-output-record.ts
 var LEG_OUTPUT_TAIL_BYTES = 64 * 1024;
@@ -77983,7 +78236,7 @@ async function getClient2() {
 var SOURCES = ["worker", "launcher"];
 function readCapture(path5) {
   try {
-    return readFileSync20(path5, "utf8");
+    return readFileSync21(path5, "utf8");
   } catch (err) {
     console.error(
       `harmony leg-output record: WARNING \u2014 could not read the capture file ${path5} (${err?.message ?? String(err)}); it contributes nothing to this row`
@@ -78059,11 +78312,11 @@ function registerLegOutputCommands(program3) {
 
 // src/cli/commands/gates.ts
 import { execFileSync as execFileSync4, spawnSync } from "node:child_process";
-import { mkdirSync as mkdirSync10, readFileSync as readFileSync21, renameSync as renameSync7, writeFileSync as writeFileSync13 } from "node:fs";
-import { dirname as dirname13 } from "node:path";
+import { mkdirSync as mkdirSync10, readFileSync as readFileSync22, renameSync as renameSync8, writeFileSync as writeFileSync14 } from "node:fs";
+import { dirname as dirname14 } from "node:path";
 
 // src/config/notify-sync.ts
-import { createHash as createHash10 } from "node:crypto";
+import { createHash as createHash11 } from "node:crypto";
 var NOTIFY_SYNC_CACHE_RELATIVE_PATH = ".harmony/.notify-sync.json";
 function notifySyncCachePath(projectRoot) {
   return `${projectRoot}/${NOTIFY_SYNC_CACHE_RELATIVE_PATH}`;
@@ -78087,7 +78340,7 @@ function normalizeNotifyDeclaration(entries) {
   return [...byEndpoint.entries()].map(([endpoint_url, transitions]) => ({ endpoint_url, transitions: [...transitions].sort() })).sort((a3, b) => a3.endpoint_url < b.endpoint_url ? -1 : a3.endpoint_url > b.endpoint_url ? 1 : 0);
 }
 function hashNotifyDeclaration(subscriptions) {
-  return createHash10("sha256").update(`v${NORMALIZATION_VERSION}
+  return createHash11("sha256").update(`v${NORMALIZATION_VERSION}
 ${JSON.stringify(subscriptions)}`).digest("hex");
 }
 function readCachedHash(io, path5) {
@@ -78350,11 +78603,11 @@ function registerGatesCommands(program3) {
 }
 function writeGateEvidenceMarker(projectRoot, marker) {
   const filePath = gateEvidenceMarkerPath(projectRoot, marker.extension_point);
-  mkdirSync10(dirname13(filePath), { recursive: true });
+  mkdirSync10(dirname14(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  writeFileSync13(tmpPath, `${JSON.stringify(marker, null, 2)}
+  writeFileSync14(tmpPath, `${JSON.stringify(marker, null, 2)}
 `, "utf8");
-  renameSync7(tmpPath, filePath);
+  renameSync8(tmpPath, filePath);
 }
 function productionNotifySyncIO() {
   return {
@@ -78373,22 +78626,22 @@ function productionNotifySyncIO() {
     },
     readCache: (path5) => {
       try {
-        return readFileSync21(path5, "utf8");
+        return readFileSync22(path5, "utf8");
       } catch {
         return null;
       }
     },
     writeCache: (path5, contents) => {
-      mkdirSync10(dirname13(path5), { recursive: true });
+      mkdirSync10(dirname14(path5), { recursive: true });
       const tmpPath = `${path5}.tmp-${process.pid}-${Date.now()}`;
-      writeFileSync13(tmpPath, contents, "utf8");
-      renameSync7(tmpPath, path5);
+      writeFileSync14(tmpPath, contents, "utf8");
+      renameSync8(tmpPath, path5);
     }
   };
 }
 
 // src/cli/commands/notify.ts
-import { readFileSync as readFileSync22 } from "node:fs";
+import { readFileSync as readFileSync23 } from "node:fs";
 function errorMessage(err) {
   const message = err?.message;
   return message && message.trim() ? message.trim() : String(err);
@@ -78479,7 +78732,7 @@ function productionDeps() {
 }
 function readSecretFromStdin() {
   try {
-    return readFileSync22(0, "utf8");
+    return readFileSync23(0, "utf8");
   } catch {
     return "";
   }

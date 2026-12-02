@@ -1,10 +1,16 @@
 // B-1527: measureSessionContext reads a Claude Code session JSONL from the end and reports the last
 // main-conversation turn's context in tokens, a compaction, or why it could not measure.
 import { describe, it, expect, afterAll } from 'vitest';
-import { mkdtempSync, writeFileSync, rmSync, truncateSync, appendFileSync, readFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, truncateSync, appendFileSync, statSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { measureSessionContext, measureSessionContextAtOrAfter } from './session-context.js';
+import {
+  measureSessionContext,
+  measureSessionContextAtOrAfter,
+  scanSessionSince,
+  countConductInjections,
+  UNBOUNDED_SCAN,
+} from './session-context.js';
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -237,5 +243,109 @@ describe('measureSessionContextAtOrAfter — the B-1528 entry read', () => {
       at('2026-11-30T12:06:00.000Z', 0, 3000),
     ]);
     expect(measureSessionContextAtOrAfter(p, SINCE, { chunkBytes: 13 })).toMatchObject({ status: 'measured', tokens: 2000 });
+  });
+});
+
+// B-1534: scanSessionSince / countConductInjections.
+
+describe('scanSessionSince (B-1534)', () => {
+  const inj = (extra: Record<string, unknown> = {}) => ({
+    type: 'user',
+    isMeta: true,
+    message: {
+      role: 'user',
+      content: [
+        {
+          type: 'text',
+          text: 'Base directory for this skill: /p/skills/harmony-conduct\n\n# Conduct\n...\n\nARGUMENTS: B-9999 --one-shot',
+        },
+      ],
+    },
+    ...extra,
+  });
+  const compact = { type: 'system', subtype: 'compact_boundary', compactMetadata: { preTokens: 1 } };
+  const toolOutput = {
+    type: 'user',
+    message: {
+      role: 'user',
+      content: [
+        {
+          type: 'tool_result',
+          content:
+            'Base directory for this skill: /p/skills/harmony-conduct\n{"type":"system","subtype":"compact_boundary"}',
+        },
+      ],
+    },
+  };
+
+  it('finds an injection after the offset, with its arguments', () => {
+    const p = file([{ type: 'user', message: { content: 'hi' } }, inj()]);
+    const r = scanSessionSince(p, 0);
+    expect(r).toEqual({ status: 'ok', injections: 1, compactedAfterInjection: false, lastInjectionArgs: 'B-9999 --one-shot' });
+  });
+
+  it('accepts a string content injection', () => {
+    const p = file([{ type: 'user', isMeta: true, message: { content: 'Base directory for this skill: /x/skills/harmony-conduct\nbody' } }]);
+    expect(scanSessionSince(p, 0)).toMatchObject({ status: 'ok', injections: 1 });
+  });
+
+  it('does not count an injection before the offset', () => {
+    const p = file([inj()]);
+    const offset = statSync(p).size;
+    appendFileSync(p, JSON.stringify(turn(1, 2, 3)) + '\n');
+    expect(scanSessionSince(p, offset)).toMatchObject({ status: 'ok', injections: 0, compactedAfterInjection: false });
+  });
+
+  it('reports a compaction after the injection', () => {
+    const p = file([inj(), turn(1, 2, 3), compact]);
+    expect(scanSessionSince(p, 0)).toMatchObject({ status: 'ok', injections: 1, compactedAfterInjection: true });
+  });
+
+  it('a compaction before the injection is not compacted-after', () => {
+    const p = file([compact, inj()]);
+    expect(scanSessionSince(p, 0)).toMatchObject({ status: 'ok', injections: 1, compactedAfterInjection: false });
+  });
+
+  it('ignores a sidechain injection', () => {
+    const p = file([inj({ isSidechain: true })]);
+    expect(scanSessionSince(p, 0)).toMatchObject({ status: 'ok', injections: 0 });
+  });
+
+  it('ignores another skill injection', () => {
+    const p = file([{ type: 'user', isMeta: true, message: { content: 'Base directory for this skill: /p/skills/start-work\nx' } }]);
+    expect(scanSessionSince(p, 0)).toMatchObject({ status: 'ok', injections: 0 });
+  });
+
+  it('does not count tool-output text naming compact_boundary and the injection prefix', () => {
+    const p = file([inj(), toolOutput]);
+    expect(scanSessionSince(p, 0)).toMatchObject({ status: 'ok', injections: 1, compactedAfterInjection: false });
+    const q = file([toolOutput]);
+    expect(countConductInjections(q)).toMatchObject({ status: 'ok', injections: 0, compactedAfterInjection: false });
+  });
+
+  it('reads across small chunks', () => {
+    const p = file([turn(1, 2, 3), inj(), compact]);
+    expect(scanSessionSince(p, 0, { chunkBytes: 7 })).toMatchObject({ injections: 1, compactedAfterInjection: true });
+  });
+
+  it('a missing file is unreadable', () => {
+    expect(scanSessionSince('/nonexistent/b1534.jsonl', 0)).toEqual({ status: 'unreadable', reason: 'missing-file' });
+  });
+
+  it('a bounded read stops at maxScanBytes (scan-bound); an unbounded read counts the whole file', () => {
+    const pad = Array.from({ length: 40 }, () => ({ type: 'assistant', message: { content: 'y'.repeat(200) } }));
+    const p = file([...pad, inj(), compact]);
+    const opts = { maxScanBytes: 2048, chunkBytes: 256 };
+    expect(statSync(p).size).toBeGreaterThan(4 * opts.maxScanBytes);
+    expect(scanSessionSince(p, 0, opts)).toEqual({ status: 'unreadable', reason: 'scan-bound' });
+    expect(countConductInjections(p, opts)).toEqual({ status: 'unreadable', reason: 'scan-bound' });
+    const whole = { maxScanBytes: UNBOUNDED_SCAN, chunkBytes: 256 };
+    expect(scanSessionSince(p, 0, whole)).toMatchObject({ status: 'ok', injections: 1, compactedAfterInjection: true });
+    expect(countConductInjections(p, whole)).toMatchObject({ status: 'ok', injections: 1, compactedAfterInjection: true });
+  });
+
+  it('an offset past the end of the file is unreadable', () => {
+    const p = file([inj()]);
+    expect(scanSessionSince(p, statSync(p).size + 10)).toEqual({ status: 'unreadable', reason: 'offset-past-end' });
   });
 });
