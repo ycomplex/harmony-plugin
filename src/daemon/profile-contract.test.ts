@@ -1136,6 +1136,93 @@ describe.skipIf(!SUBPROCESS_CAPABLE)('provision.sh: B-718 resume discovery + AC5
       expect(result.status).toBe(0);
       expect(result.stdout).toContain('RESUMED');
     });
+
+    // B-1527: the token ceiling, after the byte guard. Session files carry a real main-turn record
+    // whose usage is the measured context; the REAL dist decides.
+    function writeTokenSession(homeDir: string, sessionId: string, contextTokens: number | null): void {
+      const slugDir = join(homeDir, '.claude', 'projects', '-workspace-workspace');
+      mkdirSync(slugDir, { recursive: true });
+      const line =
+        contextTokens === null
+          ? '{"type":"user","message":{"role":"user","content":"no assistant turn yet"}}'
+          : JSON.stringify({
+              type: 'assistant',
+              isSidechain: false,
+              message: {
+                model: 'claude-opus-5-5',
+                usage: { input_tokens: 0, cache_read_input_tokens: contextTokens, cache_creation_input_tokens: 0, output_tokens: 1 },
+              },
+            });
+      writeFileSync(join(slugDir, `${sessionId}.jsonl`), `${line}\n`);
+    }
+
+    function resumeOrColdClaude(): string {
+      const claudeStub = mkdtempSync(join(tmpdir(), 'b1527-fake-claude-'));
+      writeFileSync(
+        join(claudeStub, 'claude'),
+        [
+          '#!/usr/bin/env bash',
+          'if printf \'%s\\n\' "$@" | grep -q -- --resume; then',
+          '  echo "RESUMED"',
+          '  exit 0',
+          'fi',
+          'echo COLD_STARTED',
+          'exit 0',
+          '',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+      return claudeStub;
+    }
+
+    function runTokenGuard(contextTokens: number | null, runConfig: Record<string, unknown>): string {
+      const scriptDir = mkdtempSync(join(tmpdir(), 'b1527-same-'));
+      const homeDir = join(scriptDir, 'home');
+      mkdirSync(homeDir, { recursive: true });
+      writeTokenSession(homeDir, 'fake-id', contextTokens);
+      const scriptFile = join(scriptDir, 'harness.sh');
+      writeFileSync(
+        scriptFile,
+        ['#!/usr/bin/env bash', 'set -euo pipefail', 'exec 2>&1', `PLUGIN_DIR="${REAL_PLUGIN_DIR}"`, 'PROMPT="do it"', extractResumeBlock(), ''].join('\n'),
+        { mode: 0o700 },
+      );
+      return execFileSync('bash', [scriptFile], {
+        env: {
+          HARMONY_RUN_CONFIG_JSON: Buffer.from(JSON.stringify(runConfig)).toString('base64'),
+          HOME: homeDir,
+          PATH: `${resumeOrColdClaude()}:${process.env.PATH}`,
+        },
+      }).toString();
+    }
+
+    it('B-1527: starts fresh when the session\'s context is above the default token ceiling', () => {
+      const out = runTokenGuard(480_000, { session_resume: { enabled: true } });
+      expect(out).toContain('B-1527 resume-guard (same-conduction): prior session 480000 tokens, ceiling 400000 (default)');
+      expect(out).toContain('over the resume context ceiling (skip 480000 400000 default)');
+      expect(out).toContain('COLD_STARTED');
+      expect(out).not.toContain('RESUMED');
+      // no ticket for this leg (no TICKET, no harmony-conduct prompt): the note is skipped, said once
+      expect(out).toContain('no ticket is known for this leg');
+    });
+
+    it('B-1527: resumes when the session\'s context is below the ceiling', () => {
+      const out = runTokenGuard(120_000, { session_resume: { enabled: true } });
+      expect(out).toContain('120000 tokens, ceiling 400000 (default)');
+      expect(out).toContain('RESUMED');
+    });
+
+    it('B-1527: resumes when the session cannot be measured', () => {
+      const out = runTokenGuard(null, { session_resume: { enabled: true } });
+      expect(out).toContain('unmeasured (no-qualifying-record)');
+      expect(out).toContain('RESUMED');
+    });
+
+    it('B-1527: honours a run override of the ceiling', () => {
+      const out = runTokenGuard(120_000, { session_resume: { enabled: true, max_context_tokens: 100_000 } });
+      expect(out).toContain('ceiling 100000 (run-override)');
+      expect(out).toContain('COLD_STARTED');
+      expect(out).not.toContain('RESUMED');
+    });
   });
 
   describe('EXECUTED SESSION_RESUME_ENABLED jq parse-failure signal (B-718 reopen fix, item 3)', () => {
@@ -3711,6 +3798,159 @@ describe.skipIf(!SUBPROCESS_CAPABLE)('entrypoint.sh: B-718 cross-conduction resu
       );
       expect(result.status).toBe(0);
       expect(result.stderr).toContain('CLAUDE_HEADLESS_FLAGS=[ --resume sess-old]');
+    });
+
+    // B-1527: the token ceiling on the cross-conduction path (after the byte guard).
+    function siblingWithTokens(contextTokens: number | null): string {
+      const dir = mkdtempSync(join(tmpdir(), 'b1527-mount-root-'));
+      const oldSlug = join(dir, 'B-772', 'cond-old', 'projects', '-workspace-workspace');
+      mkdirSync(oldSlug, { recursive: true });
+      const line =
+        contextTokens === null
+          ? '{"type":"queue-operation"}'
+          : JSON.stringify({
+              type: 'assistant',
+              isSidechain: false,
+              message: {
+                model: 'claude-opus-5-5',
+                usage: { input_tokens: 0, cache_read_input_tokens: contextTokens, cache_creation_input_tokens: 0, output_tokens: 1 },
+              },
+            });
+      writeFileSync(join(oldSlug, 'sess-old.jsonl'), `${line}\n`);
+      return dir;
+    }
+    const rc = (v: Record<string, unknown>) => Buffer.from(JSON.stringify(v)).toString('base64');
+
+    it('B-1527: does NOT inject --resume above the token ceiling, and exports the skip for provision.sh', () => {
+      const dir = siblingWithTokens(480_000);
+      const result = runTranscriptBlockWithRealPluginDir(
+        { CONDUCTION_ID: 'cond-new', TICKET: 'B-772', HARMONY_RUN_CONFIG_JSON: rc({ session_resume: { enabled: true } }) },
+        dir,
+      );
+      expect(result.status).toBe(0);
+      expect(result.stderr).toContain('CLAUDE_HEADLESS_FLAGS=[]');
+      expect(result.stderr).toContain('B-1527 resume-guard (cross-conduction): prior session 480000 tokens, ceiling 400000 (default)');
+      expect(result.stderr).toContain('NOT injecting --resume, starting fresh');
+      // the skipped session is not copied into this conduction's tree
+      expect(existsSync(join(dir, 'B-772', 'cond-new', 'projects', '-workspace-workspace', 'sess-old.jsonl'))).toBe(false);
+    });
+
+    it('B-1527: injects --resume below the token ceiling', () => {
+      const dir = siblingWithTokens(120_000);
+      const result = runTranscriptBlockWithRealPluginDir(
+        { CONDUCTION_ID: 'cond-new', TICKET: 'B-772', HARMONY_RUN_CONFIG_JSON: rc({ session_resume: { enabled: true } }) },
+        dir,
+      );
+      expect(result.status).toBe(0);
+      expect(result.stderr).toContain('CLAUDE_HEADLESS_FLAGS=[ --resume sess-old]');
+    });
+
+    it('B-1527: injects --resume when the sibling session cannot be measured', () => {
+      const dir = siblingWithTokens(null);
+      const result = runTranscriptBlockWithRealPluginDir(
+        { CONDUCTION_ID: 'cond-new', TICKET: 'B-772', HARMONY_RUN_CONFIG_JSON: rc({ session_resume: { enabled: true } }) },
+        dir,
+      );
+      expect(result.status).toBe(0);
+      expect(result.stderr).toContain('unmeasured (no-qualifying-record)');
+      expect(result.stderr).toContain('CLAUDE_HEADLESS_FLAGS=[ --resume sess-old]');
+    });
+
+    it('B-1527: honours a run override of the ceiling', () => {
+      const dir = siblingWithTokens(120_000);
+      const result = runTranscriptBlockWithRealPluginDir(
+        {
+          CONDUCTION_ID: 'cond-new',
+          TICKET: 'B-772',
+          HARMONY_RUN_CONFIG_JSON: rc({ session_resume: { enabled: true, max_context_tokens: 100_000 } }),
+        },
+        dir,
+      );
+      expect(result.status).toBe(0);
+      expect(result.stderr).toContain('ceiling 100000 (run-override)');
+      expect(result.stderr).toContain('CLAUDE_HEADLESS_FLAGS=[]');
+    });
+
+    // B-1527: run the entrypoint's cross-conduction finish, then exec provision.sh's resume block
+    // (extracted verbatim), as the real entrypoint does, against ONE sibling session, with a
+    // recorder CLI: resume-guard and agent go to the real dist, skip-note is only recorded.
+    function runEntrypointThenProvision(contextTokens: number): { output: string; calls: string[] } {
+      const mountRoot = siblingWithTokens(contextTokens);
+      const dir = mkdtempSync(join(tmpdir(), 'b1527-once-'));
+      const homeDir = join(dir, 'home');
+      mkdirSync(join(homeDir, '.claude', 'projects'), { recursive: true });
+      mkdirSync(join(homeDir, '.claude', 'logs'), { recursive: true });
+      const recorder = join(dir, 'calls.log');
+      const pluginDir = join(dir, 'plugin');
+      mkdirSync(join(pluginDir, 'dist', 'bin'), { recursive: true });
+      const realCli = join(REAL_PLUGIN_DIR, 'dist', 'bin', 'harmony.js');
+      writeFileSync(
+        join(pluginDir, 'dist', 'bin', 'harmony.js'),
+        [
+          'const argv = process.argv.slice(2);',
+          `require('node:fs').appendFileSync(${JSON.stringify(recorder)}, argv.join(' ') + '\\n');`,
+          "if (argv[0] === 'session' && argv[1] === 'skip-note') process.exit(0);",
+          "if (argv[0] !== 'agent' && !(argv[0] === 'session' && argv[1] === 'resume-guard')) process.exit(1);",
+          `const r = require('node:child_process').spawnSync(process.execPath, [${JSON.stringify(realCli)}, ...argv], { stdio: 'inherit' });`,
+          'process.exit(r.status ?? 1);',
+          '',
+        ].join('\n'),
+      );
+      const claudeStub = mkdtempSync(join(tmpdir(), 'b1527-once-claude-'));
+      writeFileSync(
+        join(claudeStub, 'claude'),
+        ['#!/usr/bin/env bash', 'if printf \'%s\\n\' "$@" | grep -q -- --resume; then echo RESUMED; else echo COLD_STARTED; fi', 'exit 0', ''].join('\n'),
+        { mode: 0o755 },
+      );
+      const provisionText = readFileSync(provisionPath, 'utf8');
+      const start = provisionText.indexOf('# --- B-718: same-conduction resume discovery + best-effort --resume wiring (AC5). -----------');
+      const endMarker = 'exit "$LEG_EXIT"';
+      const end = provisionText.indexOf(endMarker, start);
+      expect(start).toBeGreaterThanOrEqual(0);
+      expect(end).toBeGreaterThan(start);
+      const provisionScript = join(dir, 'provision-part.sh');
+      writeFileSync(
+        provisionScript,
+        ['#!/usr/bin/env bash', 'set -euo pipefail', `PLUGIN_DIR="${pluginDir}"`, 'PROMPT="/harmony-plugin:harmony-conduct B-772 --one-shot"', provisionText.slice(start, end + endMarker.length), ''].join('\n'),
+        { mode: 0o700 },
+      );
+      const entryScript = join(dir, 'entry-part.sh');
+      writeFileSync(
+        entryScript,
+        ['#!/usr/bin/env bash', 'set -euo pipefail', 'exec 2>&1', extractTranscriptBlock(), `b772_finish_cross_conduction_resume "${pluginDir}"`, `exec bash "${provisionScript}"`, ''].join('\n'),
+        { mode: 0o700 },
+      );
+      const output = execFileSync('bash', [entryScript], {
+        env: {
+          CONDUCTION_ID: 'cond-new',
+          TICKET: 'B-772',
+          HARMONY_RUN_CONFIG_JSON: rc({ session_resume: { enabled: true } }),
+          HARMONY_TRANSCRIPT_MOUNT_ROOT: mountRoot,
+          HOME: homeDir,
+          PATH: `${claudeStub}:${process.env.PATH}`,
+        },
+      }).toString();
+      const calls = existsSync(recorder) ? readFileSync(recorder, 'utf8').split('\n').filter(Boolean) : [];
+      return { output, calls };
+    }
+
+    it('B-1527: a cross-conduction skip is decided once and commented once', () => {
+      const { output, calls } = runEntrypointThenProvision(480_000);
+      expect(output).toContain('COLD_STARTED');
+      expect(output).not.toContain('RESUMED');
+      expect(calls.filter((c) => c.startsWith('session resume-guard'))).toHaveLength(1);
+      const notes = calls.filter((c) => c.startsWith('session skip-note'));
+      expect(notes).toEqual([
+        'session skip-note --ticket B-772 --tokens 480000 --ceiling 400000 --source default --path cross-conduction',
+      ]);
+    });
+
+    it('B-1527: a cross-conduction session below the ceiling resumes with no skip note', () => {
+      const { output, calls } = runEntrypointThenProvision(120_000);
+      expect(output).toContain('RESUMED');
+      // entrypoint and provision both measure the same copied file and both say resume
+      expect(calls.filter((c) => c.startsWith('session resume-guard'))).toHaveLength(2);
+      expect(calls.filter((c) => c.startsWith('session skip-note'))).toHaveLength(0);
     });
   });
 
