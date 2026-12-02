@@ -245,3 +245,138 @@ export function measureSessionContextAtOrAfter(
     }
   }
 }
+
+// ---------------------------------------------------------------------------------------------------
+// B-1534: the conduct-injection scan. A worker leg that RESUMES a session sends a short continuation
+// prompt instead of the whole harmony-conduct skill only when the session already holds a current,
+// uncompacted copy of it. `scanSessionSince` reads records at byte >= offset, forward, with the same
+// per-line JSON parsing as the reads above (never a text grep: raw text carries "compact_boundary"
+// inside tool output).
+//
+// Record shapes:
+//   - conduct injection: {type:'user', isMeta:true, message:{content: string | [{type:'text', text}]}}
+//     whose text starts with 'Base directory for this skill: ' and whose first line ends with
+//     '/skills/harmony-conduct'. A sidechain record (isSidechain:true) is ignored.
+//   - compaction: {type:'system', subtype:'compact_boundary'}.
+// NEVER throws.
+
+export type SessionScanResult =
+  | { status: 'ok'; injections: number; compactedAfterInjection: boolean; lastInjectionArgs?: string }
+  | { status: 'unreadable'; reason: string };
+
+const INJECTION_PREFIX = 'Base directory for this skill: ';
+const CONDUCT_SKILL_SUFFIX = '/skills/harmony-conduct';
+
+function injectionText(r: Record<string, unknown>): string | null {
+  if (r.type !== 'user' || r.isMeta !== true || r.isSidechain === true) return null;
+  const msg = r.message;
+  if (!msg || typeof msg !== 'object') return null;
+  const content = (msg as Record<string, unknown>).content;
+  let text: string | undefined;
+  if (typeof content === 'string') text = content;
+  else if (Array.isArray(content)) {
+    for (const part of content) {
+      if (part && typeof part === 'object' && (part as Record<string, unknown>).type === 'text') {
+        const t = (part as Record<string, unknown>).text;
+        if (typeof t === 'string') {
+          text = t;
+          break;
+        }
+      }
+    }
+  }
+  if (typeof text !== 'string' || !text.startsWith(INJECTION_PREFIX)) return null;
+  const firstLine = text.split('\n', 1)[0].trimEnd();
+  return firstLine.endsWith(CONDUCT_SKILL_SUFFIX) ? text : null;
+}
+
+/** The ARGUMENTS line of an injected skill body, when Claude Code appended one. */
+function injectionArgs(text: string): string | undefined {
+  const m = /^ARGUMENTS: (.*)$/m.exec(text);
+  return m ? m[1].trim() : undefined;
+}
+
+export function scanSessionSince(
+  path: string,
+  offset: number,
+  opts: MeasureSessionContextOptions = {},
+): SessionScanResult {
+  const start0 = Number.isFinite(offset) && offset > 0 ? Math.floor(offset) : 0;
+  const maxScan = opts.maxScanBytes ?? DEFAULT_SESSION_SCAN_BYTES;
+  const chunkSize = Math.max(1, opts.chunkBytes ?? DEFAULT_CHUNK_BYTES);
+  let fd: number | undefined;
+  try {
+    try {
+      fd = openSync(path, 'r');
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      return { status: 'unreadable', reason: code === 'ENOENT' ? 'missing-file' : `unreadable (${code ?? 'error'})` };
+    }
+    const size = fstatSync(fd).size;
+    if (size === 0) return { status: 'unreadable', reason: 'empty-file' };
+    if (start0 > size) return { status: 'unreadable', reason: 'offset-past-end' };
+
+    let injections = 0;
+    let compactedAfterInjection = false;
+    let lastInjectionArgs: string | undefined;
+    const handle = (bytes: Buffer): void => {
+      const line = bytes.toString('utf8').trim();
+      if (!line) return;
+      if (!line.includes('compact_boundary') && !line.includes(INJECTION_PREFIX)) return; // cheap pre-filter
+      let rec: unknown;
+      try {
+        rec = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (!rec || typeof rec !== 'object') return;
+      const r = rec as Record<string, unknown>;
+      if (r.type === 'system' && r.subtype === 'compact_boundary') {
+        if (injections > 0) compactedAfterInjection = true;
+        return;
+      }
+      const text = injectionText(r);
+      if (text !== null) {
+        injections += 1;
+        lastInjectionArgs = injectionArgs(text) ?? lastInjectionArgs;
+      }
+    };
+
+    let pos = start0;
+    let carry: Buffer = Buffer.alloc(0);
+    while (pos < size) {
+      if (pos - start0 >= maxScan) return { status: 'unreadable', reason: 'scan-bound' };
+      const len = Math.min(chunkSize, size - pos, maxScan - (pos - start0));
+      const buf = Buffer.alloc(len);
+      const n = readSync(fd, buf, 0, len, pos);
+      if (n <= 0) break;
+      pos += n;
+      const data = carry.length ? Buffer.concat([carry, buf.subarray(0, n)]) : buf.subarray(0, n);
+      let start = 0;
+      for (let nl = data.indexOf(0x0a, start); nl >= 0; nl = data.indexOf(0x0a, start)) {
+        handle(data.subarray(start, nl));
+        start = nl + 1;
+      }
+      carry = Buffer.from(data.subarray(start));
+    }
+    if (carry.length) handle(carry);
+    const out: SessionScanResult = { status: 'ok', injections, compactedAfterInjection };
+    if (lastInjectionArgs !== undefined) out.lastInjectionArgs = lastInjectionArgs;
+    return out;
+  } catch (err) {
+    return { status: 'unreadable', reason: `error (${(err as Error)?.message ?? 'unknown'})` };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/** B-1534: the conduct injections in a whole session file (offset 0). NEVER throws. */
+export function countConductInjections(path: string, opts: MeasureSessionContextOptions = {}): SessionScanResult {
+  return scanSessionSince(path, 0, opts);
+}

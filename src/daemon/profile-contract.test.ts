@@ -17,6 +17,7 @@ import {
   utimesSync,
   truncateSync,
   chmodSync,
+  readdirSync,
 } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
@@ -1433,6 +1434,266 @@ describe.skipIf(!SUBPROCESS_CAPABLE)('provision.sh: B-718 resume discovery + AC5
       expect(result.status).toBe(0);
       expect(result.stdout).toContain('RESUMED_WITH=same-conduction-id');
       expect(result.stdout).not.toContain('ext-sess-id');
+    });
+  });
+
+  // B-1534: the prompt each invocation sends (full skill or a short continuation) and its log line,
+  // driven through the REAL extracted block with the REAL compiled chooser (REAL_PLUGIN_DIR's dist).
+  describe('B-1534: prompt choice + log line (EXECUTED)', () => {
+    const CONDUCT_PROMPT = '/harmony-plugin:harmony-conduct B-9999 --one-shot';
+    const NO_SKILL_SENTENCE =
+      'Do not invoke the harmony-conduct skill again through the Skill tool: its instructions are already loaded.';
+    const INJECTION_LINE = JSON.stringify({
+      type: 'user',
+      isMeta: true,
+      message: { content: [{ type: 'text', text: 'Base directory for this skill: /p/skills/harmony-conduct\n\nbody' }] },
+    });
+    const COMPACT_LINE = JSON.stringify({ type: 'system', subtype: 'compact_boundary' });
+    const SLUG = '-workspace-workspace';
+
+    /** A claude stub: logs each invocation's argv (NUL-separated) to $B1534_LOG/argv.<n>; a resume
+     *  appends an injection record to the resumed transcript only when sent the full prompt; a cold
+     *  start creates `new-sid.jsonl` holding one injection. Prints a JSON result naming the session. */
+    function stubClaude(): string {
+      const d = mkdtempSync(join(tmpdir(), 'b1534-fake-claude-'));
+      writeFileSync(
+        join(d, 'claude'),
+        [
+          '#!/usr/bin/env bash',
+          'n=$(ls "$B1534_LOG" | wc -l | tr -d " ")',
+          'printf "%s\\0" "$@" > "$B1534_LOG/argv.$n"',
+          'resume=""; prev=""',
+          'for a in "$@"; do if [ "$prev" = --resume ]; then resume="$a"; fi; prev="$a"; done',
+          'full=0; for a in "$@"; do case "$a" in /harmony-plugin:harmony-conduct*) full=1 ;; esac; done',
+          'if [ -n "$resume" ]; then',
+          '  if [ "${B1534_FAIL_RESUME:-0}" = 1 ]; then echo "No conversation found with session ID: $resume" >&2; exit 1; fi',
+          `  f="$HOME/.claude/projects/${SLUG}/$resume.jsonl"`,
+          `  if [ "$full" = 1 ]; then printf '%s\\n' '${INJECTION_LINE}' >> "$f"; fi`,
+          '  echo "{\\"type\\":\\"result\\",\\"result\\":\\"RESUMED\\",\\"session_id\\":\\"$resume\\"}"',
+          'else',
+          `  mkdir -p "$HOME/.claude/projects/${SLUG}"`,
+          `  printf '%s\\n' '${INJECTION_LINE}' > "$HOME/.claude/projects/${SLUG}/new-sid.jsonl"`,
+          '  echo "{\\"type\\":\\"result\\",\\"result\\":\\"COLD\\",\\"session_id\\":\\"new-sid\\"}"',
+          'fi',
+          'exit 0',
+          '',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+      return d;
+    }
+
+    /** A plugin dir whose harmony.js forwards to the real CLI, except `session prompt-choice`,
+     *  which prints garbage and exits 1. */
+    function brokenChooserPluginDir(): string {
+      const dir = mkdtempSync(join(tmpdir(), 'b1534-broken-chooser-'));
+      const realCli = fileURLToPath(new URL('../../dist/bin/harmony.js', import.meta.url));
+      mkdirSync(join(dir, 'dist', 'bin'), { recursive: true });
+      writeFileSync(
+        join(dir, 'dist', 'bin', 'harmony.js'),
+        [
+          'const argv = process.argv.slice(2);',
+          "if (argv[0] === 'session' && argv[1] === 'prompt-choice') { process.stdout.write('not json {'); process.exit(1); }",
+          "const r = require('node:child_process').spawnSync(process.execPath, [" +
+            JSON.stringify(realCli) +
+            ", ...argv], { stdio: 'inherit' });",
+          'process.exit(r.status ?? 1);',
+          '',
+        ].join('\n'),
+      );
+      return dir;
+    }
+
+    function sessionFile(home: string, id: string): string {
+      return join(home, '.claude', 'projects', SLUG, `${id}.jsonl`);
+    }
+    function markerFile(home: string, id: string): string {
+      return join(home, '.claude', 'projects', SLUG, `${id}.harmony-injection.json`);
+    }
+
+    /** A prior session 'fake-id' with a marker written by the REAL record-injection, then the
+     *  injection record (and optional extra lines), then the marker patched by `patch`. */
+    function priorSession(home: string, extra: string[] = [], patch: Record<string, unknown> = {}, withMarker = true): void {
+      const f = sessionFile(home, 'fake-id');
+      mkdirSync(join(home, '.claude', 'projects', SLUG), { recursive: true });
+      writeFileSync(f, '{"type":"user","message":{"role":"user","content":"earlier"}}\n');
+      if (withMarker) {
+        execFileSync(process.execPath, [
+          join(REAL_PLUGIN_DIR, 'dist', 'bin', 'harmony.js'),
+          'session', 'record-injection', '--prompt', CONDUCT_PROMPT, '--plugin-dir', REAL_PLUGIN_DIR,
+          '--session-file', f, '--offset', String(readFileSync(f).length),
+        ]);
+        const m = JSON.parse(readFileSync(markerFile(home, 'fake-id'), 'utf8'));
+        writeFileSync(markerFile(home, 'fake-id'), JSON.stringify({ ...m, ...patch }));
+      }
+      writeFileSync(f, readFileSync(f, 'utf8') + [INJECTION_LINE, ...extra].join('\n') + '\n');
+    }
+
+    function run(opts: {
+      home: string;
+      resume?: boolean;
+      failResume?: boolean;
+      pluginDir?: string;
+    }): { status: number | null; stdout: string; stderr: string; argvs: string[][] } {
+      const scriptDir = mkdtempSync(join(tmpdir(), 'b1534-provision-'));
+      const log = join(scriptDir, 'log');
+      mkdirSync(log);
+      const scriptFile = join(scriptDir, 'harness.sh');
+      writeFileSync(
+        scriptFile,
+        [
+          '#!/usr/bin/env bash',
+          'set -euo pipefail',
+          `PLUGIN_DIR="${opts.pluginDir ?? REAL_PLUGIN_DIR}"`,
+          `PROMPT="${CONDUCT_PROMPT}"`,
+          extractResumeBlock(),
+          '',
+        ].join('\n'),
+        { mode: 0o700 },
+      );
+      const r = spawnSync('bash', [scriptFile], {
+        env: {
+          ...(opts.resume ? enabledRunConfigEnv() : {}),
+          HOME: opts.home,
+          B1534_LOG: log,
+          B1534_FAIL_RESUME: opts.failResume ? '1' : '0',
+          PATH: `${stubClaude()}:${process.env.PATH}`,
+        },
+      });
+      const files = readdirSync(log).sort();
+      const argvs = files.map((name) => readFileSync(join(log, name), 'utf8').split('\0').slice(0, -1));
+      return { status: r.status, stdout: r.stdout.toString(), stderr: r.stderr.toString(), argvs };
+    }
+
+    function home(): string {
+      const d = mkdtempSync(join(tmpdir(), 'b1534-home-'));
+      return d;
+    }
+
+    it('(a) cold start: full prompt, reason new-session, and the marker is written for the new session', () => {
+      const h = home();
+      const r = run({ home: h });
+      expect(r.status).toBe(0);
+      expect(r.stderr).toContain('B-1534: prompt=full reason=new-session invocation=cold session=new');
+      expect(r.argvs).toHaveLength(1);
+      expect(r.argvs[0]).toContain(CONDUCT_PROMPT);
+      const m = JSON.parse(readFileSync(markerFile(h, 'new-sid'), 'utf8'));
+      expect(m).toMatchObject({ v: 1, args: 'B-9999 --one-shot', plugin_dir: REAL_PLUGIN_DIR, transcript_offset: 0 });
+    });
+
+    it('(b) resume of a session holding the current injection: continuation prompt', () => {
+      const h = home();
+      priorSession(h);
+      const before = readFileSync(markerFile(h, 'fake-id'), 'utf8');
+      const r = run({ home: h, resume: true });
+      expect(r.status).toBe(0);
+      expect(r.stderr).toContain(
+        'B-1534: prompt=continuation reason=resumed-session-holds-current-instructions invocation=resume session=fake-id',
+      );
+      expect(r.argvs).toHaveLength(1);
+      expect(r.argvs[0]).toContain('--resume');
+      expect(r.argvs[0]).not.toContain(CONDUCT_PROMPT);
+      const sent = r.argvs[0].find((a) => a.startsWith('Continue /harmony-plugin:harmony-conduct'));
+      expect(sent).toBeDefined();
+      expect(sent).toContain('ARGUMENTS: B-9999 --one-shot.');
+      expect(sent).toContain(NO_SKILL_SENTENCE);
+      // a continuation writes no new marker
+      expect(readFileSync(markerFile(h, 'fake-id'), 'utf8')).toBe(before);
+    });
+
+    it('(c) compaction after the injection: full, compacted-since-injection; a fresh marker is recorded', () => {
+      const h = home();
+      priorSession(h, [COMPACT_LINE]);
+      const sizeBefore = readFileSync(sessionFile(h, 'fake-id')).length;
+      const r = run({ home: h, resume: true });
+      expect(r.status).toBe(0);
+      expect(r.stderr).toContain('B-1534: prompt=full reason=compacted-since-injection invocation=resume session=fake-id');
+      expect(r.argvs[0]).toContain(CONDUCT_PROMPT);
+      expect(JSON.parse(readFileSync(markerFile(h, 'fake-id'), 'utf8')).transcript_offset).toBe(sizeBefore);
+    });
+
+    it('(d) marker from another plugin version: full, plugin-version-changed', () => {
+      const h = home();
+      priorSession(h, [], { plugin_version: '0.0.1-other' });
+      const r = run({ home: h, resume: true });
+      expect(r.stderr).toContain('B-1534: prompt=full reason=plugin-version-changed invocation=resume');
+      expect(r.argvs[0]).toContain(CONDUCT_PROMPT);
+    });
+
+    it('(e) marker from other skill text: full, skill-text-changed', () => {
+      const h = home();
+      priorSession(h, [], { skill_sha256: '0'.repeat(64) });
+      const r = run({ home: h, resume: true });
+      expect(r.stderr).toContain('B-1534: prompt=full reason=skill-text-changed invocation=resume');
+      expect(r.argvs[0]).toContain(CONDUCT_PROMPT);
+    });
+
+    it('(f) marker for other arguments: full, arguments-changed', () => {
+      const h = home();
+      priorSession(h, [], { args: 'B-9999' });
+      const r = run({ home: h, resume: true });
+      expect(r.stderr).toContain('B-1534: prompt=full reason=arguments-changed invocation=resume');
+      expect(r.argvs[0]).toContain(CONDUCT_PROMPT);
+    });
+
+    it('(g) no marker: full, no-marker', () => {
+      const h = home();
+      priorSession(h, [], {}, false);
+      const r = run({ home: h, resume: true });
+      expect(r.stderr).toContain('B-1534: prompt=full reason=no-marker invocation=resume session=fake-id');
+      expect(r.argvs[0]).toContain(CONDUCT_PROMPT);
+    });
+
+    it('(h) prompt-choice failing (garbage, exit 1): full, chooser-failed, and the leg still runs', () => {
+      const h = home();
+      priorSession(h);
+      const r = run({ home: h, resume: true, pluginDir: brokenChooserPluginDir() });
+      expect(r.status).toBe(0);
+      expect(r.stderr).toContain('B-1534: prompt=full reason=chooser-failed invocation=resume session=fake-id');
+      expect(r.argvs).toHaveLength(1);
+      expect(r.argvs[0]).toContain(CONDUCT_PROMPT);
+      expect(r.stdout).toContain('RESUMED');
+    });
+
+    it('(i) marker write failing: one stderr line, exit code unchanged', () => {
+      const h = home();
+      // a directory where the new session's marker file would be renamed to
+      mkdirSync(markerFile(h, 'new-sid'), { recursive: true });
+      const r = run({ home: h });
+      expect(r.status).toBe(0);
+      expect(r.stdout).toContain('COLD');
+      const lines = r.stderr.split('\n').filter((l) => l.startsWith('B-1534: could not write the injection marker ('));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatch(/; the next resume re-sends the full skill\.$/);
+    });
+
+    it('(i) no session id in the output: one stderr line, exit code unchanged', () => {
+      const h = home();
+      const stub = mkdtempSync(join(tmpdir(), 'b1534-nosid-'));
+      writeFileSync(join(stub, 'claude'), '#!/usr/bin/env bash\necho plain-output\nexit 0\n', { mode: 0o755 });
+      const scriptDir = mkdtempSync(join(tmpdir(), 'b1534-provision-nosid-'));
+      const scriptFile = join(scriptDir, 'harness.sh');
+      writeFileSync(
+        scriptFile,
+        ['#!/usr/bin/env bash', 'set -euo pipefail', `PLUGIN_DIR="${REAL_PLUGIN_DIR}"`, `PROMPT="${CONDUCT_PROMPT}"`, extractResumeBlock(), ''].join('\n'),
+        { mode: 0o700 },
+      );
+      const r = spawnSync('bash', [scriptFile], { env: { HOME: h, PATH: `${stub}:${process.env.PATH}` } });
+      expect(r.status).toBe(0);
+      expect(r.stderr.toString()).toContain("B-1534: no session id in this invocation's output; no injection marker written.");
+    });
+
+    it('(j) cold fallback after a failed resume attach: full, reason cold-fallback', () => {
+      const h = home();
+      priorSession(h);
+      const r = run({ home: h, resume: true, failResume: true });
+      expect(r.status).toBe(0);
+      expect(r.stderr).toContain('B-1534: prompt=continuation reason=resumed-session-holds-current-instructions invocation=resume');
+      expect(r.stderr).toContain('B-1534: prompt=full reason=cold-fallback invocation=cold-fallback session=new');
+      expect(r.argvs).toHaveLength(2);
+      expect(r.argvs[1]).not.toContain('--resume');
+      expect(r.argvs[1]).toContain(CONDUCT_PROMPT);
+      expect(existsSync(markerFile(h, 'new-sid'))).toBe(true);
     });
   });
 });

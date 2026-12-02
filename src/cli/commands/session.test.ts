@@ -1,6 +1,6 @@
 // B-1527: `harmony session resume-guard` and `harmony session skip-note` — both best effort, both exit 0.
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll, type MockInstance } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Command } from 'commander';
@@ -184,5 +184,71 @@ describe('harmony session context (B-1528)', () => {
       exit: { status: 'unmeasured', reason: 'missing-file' },
       entry: { status: 'unmeasured', reason: 'missing-file' },
     });
+  });
+});
+
+// B-1534: prompt-choice, record-injection, injections — all exit 0.
+describe('harmony session prompt-choice / record-injection / injections (B-1534)', () => {
+  const PROMPT = '/harmony-plugin:harmony-conduct B-9999 --one-shot';
+  function pluginDir(): string {
+    const d = mkdtempSync(join(tmpdir(), 'b1534-cli-plugin-'));
+    dirs.push(d);
+    mkdirSync(join(d, '.claude-plugin'));
+    mkdirSync(join(d, 'skills', 'harmony-conduct'), { recursive: true });
+    writeFileSync(join(d, '.claude-plugin', 'plugin.json'), JSON.stringify({ version: '1.0.0' }));
+    writeFileSync(join(d, 'skills', 'harmony-conduct', 'SKILL.md'), '# conduct\n');
+    return d;
+  }
+  function transcript(lines: object[]): string {
+    const d = mkdtempSync(join(tmpdir(), 'b1534-cli-proj-'));
+    dirs.push(d);
+    const p = join(d, 'abc.jsonl');
+    writeFileSync(p, lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+    return p;
+  }
+  const injection = {
+    type: 'user',
+    isMeta: true,
+    message: { content: 'Base directory for this skill: /p/skills/harmony-conduct\nbody' },
+  };
+
+  it('prompt-choice cold prints one full JSON line', async () => {
+    expect(await run(['session', 'prompt-choice', '--prompt', PROMPT, '--plugin-dir', pluginDir(), '--invocation', 'cold'])).toBe(0);
+    expect(JSON.parse(out())).toEqual({ prompt_kind: 'full', reason: 'new-session', prompt: PROMPT });
+  });
+
+  it('record-injection then prompt-choice resume → continuation', async () => {
+    const p = pluginDir();
+    const s = transcript([injection]);
+    expect(
+      await run(['session', 'record-injection', '--prompt', PROMPT, '--plugin-dir', p, '--session-file', s, '--offset', '0']),
+    ).toBe(0);
+    expect(err()).toBe('');
+    expect(existsSync(s.replace(/\.jsonl$/, '.harmony-injection.json'))).toBe(true);
+    expect(
+      await run(['session', 'prompt-choice', '--prompt', PROMPT, '--plugin-dir', p, '--invocation', 'resume', '--session-file', s]),
+    ).toBe(0);
+    const c = JSON.parse(out());
+    expect(c.prompt_kind).toBe('continuation');
+    expect(c.reason).toBe('resumed-session-holds-current-instructions');
+    expect(c.prompt).toContain('ARGUMENTS: B-9999 --one-shot.');
+  });
+
+  it('record-injection failure prints one stderr line and exits 0', async () => {
+    expect(
+      await run([
+        'session', 'record-injection', '--prompt', PROMPT, '--plugin-dir', pluginDir(),
+        '--session-file', '/nonexistent/b1534/s.jsonl', '--offset', '0',
+      ]),
+    ).toBe(0);
+    expect(err()).toMatch(/^B-1534: could not write the injection marker \(.+\); the next resume re-sends the full skill\.\n$/);
+  });
+
+  it('injections counts, and reports unreadable for a missing file', async () => {
+    expect(await run(['session', 'injections', transcript([injection, { type: 'system', subtype: 'compact_boundary' }])])).toBe(0);
+    expect(out()).toBe('injections=1 compacted_after_injection=true');
+    logSpy.mockClear();
+    expect(await run(['session', 'injections', '/nonexistent/b1534/s.jsonl'])).toBe(0);
+    expect(out()).toBe('unreadable missing-file');
   });
 });

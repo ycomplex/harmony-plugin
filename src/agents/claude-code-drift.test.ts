@@ -60,7 +60,8 @@ function headlessProblems(provision: string): string[] {
   if (!fn) p.push('_agent_argv() not found');
   for (const needle of [
     'node "$PLUGIN_DIR/dist/bin/harmony.js" agent argv',
-    `--plugin-dir "$PLUGIN_DIR" --prompt "$PROMPT"`,
+    // B-1534: the prompt is the chooser's (a continuation on a qualifying resume), else $PROMPT.
+    `--plugin-dir "$PLUGIN_DIR" --prompt "\${INVOCATION_PROMPT:-$PROMPT}"`,
     `resume_args=(--resume "$1")`,
     `model_args=(--model "$CURRENT_MODEL")`,
     '-- ${EXTRA_HEADLESS_FLAGS_BASE[@]+"${EXTRA_HEADLESS_FLAGS_BASE[@]}"}',
