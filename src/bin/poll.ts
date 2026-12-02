@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // B-532: the conductor's bundled background poll script.
 //
-// Launched by skills/harmony-conduct (§4c) via Bash(run_in_background) after the conductor surfaces a
+// Launched by skills/harmony-shared/conduct-interactive.md (§4c) via Bash(run_in_background) after the conductor surfaces a
 // brief at a controlled pause:
 //
 //     node ${CLAUDE_PLUGIN_ROOT}/dist/bin/poll.js <ticket>
@@ -49,7 +49,7 @@ const EXIT = {
   error: 1, // could not run (no token / unrecoverable error)
   // B-691: armed against a non-pause — the ball was never with the human, so this watch can never
   // fire. Distinct from `timeout` because the conductor's response differs: timeout degrades to
-  // persist-and-resume, this files a worker-question elicitation round (harmony-conduct §4c/§4e).
+  // persist-and-resume, this files a worker-question elicitation round (harmony-shared/conduct-interactive.md §4c, harmony-conduct §4e).
   unwatchable: 3,
 } as const;
 

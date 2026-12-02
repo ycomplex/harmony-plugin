@@ -1,6 +1,6 @@
 // B-532: the pure, dependency-injected core of the conductor's background watch.
 //
-// The conductor (skills/harmony-conduct, §4c) launches a bundled background poll script
+// The conductor (skills/harmony-shared/conduct-interactive.md, §4c) launches a bundled background poll script
 // (src/bin/poll.ts → dist/bin/poll.js) via Bash(run_in_background) after surfacing a brief at a
 // controlled pause. That script reads the ticket via the IN-PROCESS shared core (getTask), captures a
 // baseline + an anchored launch stamp, and drives THIS loop. The loop watches one Harmony ticket and

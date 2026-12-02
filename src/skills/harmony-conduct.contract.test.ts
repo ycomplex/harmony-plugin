@@ -1,11 +1,14 @@
 import { describe, it, expect } from 'vitest';
-import { readSkill, referencedHarmonyTools } from './skill-contract.js';
+import { readSkill, readSharedDoc, referencedHarmonyTools } from './skill-contract.js';
 import { registerTools } from '../tools/index.js';
 
 const REGISTERED = new Set(registerTools().map((t) => t.name));
 
 describe('harmony-conduct skill contract', () => {
   const skill = readSkill('harmony-conduct');
+  // B-1536: interactive-only text (progress overview, §4 pause wording, §4c watch + poll-exit cases,
+  // controlled-contract restatement, out-of-scope list) moved here; its pins are re-homed, not weakened.
+  const interactive = readSharedDoc('conduct-interactive');
 
   it('has valid frontmatter', () => {
     expect(skill.frontmatter.name).toBe('harmony-conduct');
@@ -66,8 +69,9 @@ describe('harmony-conduct skill contract', () => {
     expect(body).toMatch(/2b|2c|2d/);
     // The deterministic risk-class floor ships in 2c; only the quantitative *score* / breaker-tuning is
     // scoped OUT (2d+). The floor itself is now in-scope, so we assert the deferral is about the SCORE.
-    expect(body).toContain('circuit-breaker');
-    expect(body).toMatch(/risk score|numeric risk|quantitative risk/);
+    // B-1536: the out-of-scope list moved to conduct-interactive.md.
+    expect(interactive.toLowerCase()).toContain('circuit-breaker');
+    expect(interactive.toLowerCase()).toMatch(/risk score|numeric risk|quantitative risk/);
   });
 
   it('RISK-CLASS FLOOR (2c): a non-discretionary floor that names the risk classes it detects', () => {
@@ -214,7 +218,8 @@ describe('harmony-conduct skill contract', () => {
     expect(skill.body).toContain('harmony-revise-scope');
     expect(body).toMatch(/revise-scope|revise scope|back up|back-up/);
     // Gate-pause verb: alongside accept/edit/iterate/defer at the controlled pause.
-    expect(body).toMatch(/back up.*at this pause|revise-scope.*\/ "?back up"?|alongside accept/);
+    // B-1536: the §4 pause-verb paragraph moved to conduct-interactive.md.
+    expect(interactive.toLowerCase()).toMatch(/back up.*at this pause|revise-scope.*\/ "?back up"?|alongside accept/);
     // Agent-proposed path: a recommendation the human accepts like any other — conductor never reverts state.
     expect(body).toMatch(/recommend|recommendation/);
     expect(body).toMatch(/conductor never reverts state|never reverts state itself|only a human accept executes/);
@@ -260,12 +265,14 @@ describe('harmony-conduct skill contract', () => {
     // doesn't reliably have it, and the overview is a read-only derived view that needs no task-list tool.
     expect(skill.frontmatter['allowed-tools']).not.toMatch(/\bTodoWrite\b/);
     // The body must specify inline rendering as the design.
-    expect(skill.body.toLowerCase()).toMatch(/render.*inline|inline.*render|print the checklist inline|inline is the design/);
-    expect(skill.body.toLowerCase()).toContain('inline');
+    // B-1536: the progress overview moved to conduct-interactive.md.
+    expect(interactive.toLowerCase()).toMatch(/render.*inline|inline.*render|print the checklist inline|inline is the design/);
+    expect(interactive.toLowerCase()).toContain('inline');
   });
 
   it('the progress overview is a DERIVED VIEW from the ticket row, not session-held state', () => {
-    const body = skill.body.toLowerCase();
+    // B-1536: this text moved to conduct-interactive.md.
+    const body = interactive.toLowerCase();
     // It must be explicitly derived/regenerated from the ticket row, and explicitly NOT session state.
     expect(body).toMatch(/derived view|derive(d)? .*from the ticket row|regenerate.*from .*workflow_state/);
     expect(body).toMatch(/not session.?held state|never session state|not.*session-held/);
@@ -277,7 +284,8 @@ describe('harmony-conduct skill contract', () => {
   });
 
   it('the progress overview renders the fixed forward path as the checklist', () => {
-    const body = skill.body.toLowerCase();
+    // B-1536: this text moved to conduct-interactive.md.
+    const body = interactive.toLowerCase();
     for (const phase of ['clarify', 'decompose', 'design', 'plan', 'build', 'release', 'verify']) {
       expect(body, `progress checklist missing phase ${phase}`).toContain(phase);
     }
@@ -289,16 +297,18 @@ describe('harmony-conduct skill contract', () => {
   });
 
   it('the progress overview is rendered at the top of every loop iteration (after the re-read)', () => {
-    const body = skill.body.toLowerCase();
+    // B-1536: this text moved to conduct-interactive.md.
+    const body = interactive.toLowerCase();
     // It is tied to the get_task re-read at the top of the loop, on every iteration.
     expect(body).toMatch(/every iteration|each iteration/);
     expect(body).toMatch(/after the .*get_task|after the .*re-read|right after the .*re-read/);
   });
 
   it('B-485 AUTO-PICKUP: at a controlled pause the live session can bounded-poll get_task and consume a browser resolution', () => {
-    const body = skill.body.toLowerCase();
+    // B-1536: this text moved to conduct-interactive.md.
+    const body = interactive.toLowerCase();
     // The phase is named in the lineage.
-    expect(skill.body).toContain('B-485');
+    expect(interactive).toContain('B-485');
     expect(body).toContain('auto-pickup');
     // It is a session-scoped poll-with-backoff (locked param D4). B-532 REFINED D4: a session-/window-scoped
     // background poll that DIES WITH THE SESSION is now permitted (the bundled dist/bin/poll.js, launched via
@@ -310,14 +320,15 @@ describe('harmony-conduct skill contract', () => {
     expect(body).toMatch(/poll|polling/);
     expect(body).toMatch(/backoff/);
     // It polls get_task (the cheap detector) and reads the resolution.
-    expect(referencedHarmonyTools(skill.body)).toContain('get_task');
+    expect(referencedHarmonyTools(interactive)).toContain('get_task');
     // On poll-window expiry it degrades to today's persist-and-resume (the no-session degradation).
     expect(body).toMatch(/poll-window expiry|window expir|watch window/);
     expect(body).toMatch(/no-session degradation|persists?.*on the ticket row|next .*run/);
   });
 
   it("B-485 ORTHOGONALITY: auto-pickup consumes the human's ACTUAL command and never synthesizes a decision", () => {
-    const body = skill.body.toLowerCase();
+    // B-1536: this text moved to conduct-interactive.md.
+    const body = interactive.toLowerCase();
     // Auto-pickup only changes WHERE the human answers (browser) — it does not delegate or decide.
     expect(body).toMatch(/orthogonal/);
     expect(body).toMatch(/actual.*command|actual.*resolution|human.*actual|actual.*browser/);
@@ -367,7 +378,8 @@ describe('harmony-conduct skill contract', () => {
     // canonical home (consumed by reference, never restated).
     expect(lower).toMatch(/owning gate skill/);
     expect(body).toContain('harmony-shared/elicitation-engine.md');
-    expect(body).toMatch(/The discuss trigger/);
+    // B-1536: the line-unwrapped citation lives in the moved browser-watch paragraph.
+    expect(interactive).toMatch(/The discuss trigger/);
     // While a discussion is open, brief resolution is suspended — the escapes are offered instead.
     expect(lower).toMatch(/brief resolution is suspended/);
     expect(lower).toMatch(/force-quit/);
@@ -375,7 +387,8 @@ describe('harmony-conduct skill contract', () => {
   });
 
   it('B-461 CONSUME CASES: §4c classifies BOTH discuss-requested and discussion-cancelled (pinned on the trigger names + semantics, never case numbers)', () => {
-    const body = skill.body;
+    // B-1536: the poll-exit cases moved to conduct-interactive.md §4c.
+    const body = interactive;
     // discuss-requested: the discuss marker is present → route to the owning gate skill to open the
     // exchange and file round 1 (which consumes the marker). Scope the assertions to the consume-case
     // paragraph (its bolded heading) so a stray token elsewhere can't satisfy them.
@@ -400,7 +413,8 @@ describe('harmony-conduct skill contract', () => {
   });
 
   it('B-1204 CONSUME CASE: §4c classifies edited-in-tool after discuss-requested, routes to the owning design gate reconcile path, and keeps it out of the reshape case', () => {
-    const body = skill.body;
+    // B-1536: the poll-exit cases moved to conduct-interactive.md §4c.
+    const body = interactive;
     const dr = body.indexOf('**`discuss-requested`');
     const ei = body.indexOf('**`edited-in-tool`');
     expect(ei, 'missing the edited-in-tool consume case').toBeGreaterThan(dr);
@@ -457,7 +471,8 @@ describe('harmony-conduct skill contract', () => {
     expect(cSeg).toMatch(/pgrep/);
     expect(cSeg).toMatch(/no background watch process/);
     // The interactive default is untouched: B-500's auto-watch-default language survives the edit.
-    expect(body).toMatch(/Auto-watch is the default/);
+    // B-1536: the auto-watch-default language moved to conduct-interactive.md §4c.
+    expect(interactive).toMatch(/Auto-watch is the default/);
   });
 
   it('classifies DESIGN as side-effecting, not pure, at BOTH the synthesize and consume sites (B-747)', () => {
