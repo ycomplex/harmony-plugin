@@ -1,7 +1,7 @@
 // Identity selection has dedicated selector/integration coverage; retain legacy writer fixture queues.
 vi.mock('./entity-selector.js', () => ({ selectEntity: vi.fn(async () => null) }));
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { deriveToState, advanceWorkflow, referenceKnowledge, listTicketKnowledge, listTicketKnowledgeTool, linkTicketEntities } from './workflow.js';
+import { deriveToState, advanceWorkflow, isPendingAcceptanceExempt, referenceKnowledge, listTicketKnowledge, listTicketKnowledgeTool, linkTicketEntities } from './workflow.js';
 
 // P1 seed subset (web/supabase/migrations/20260602170200_workflow_transitions.sql)
 const TRANSITIONS = [
@@ -184,6 +184,176 @@ describe('advanceWorkflow', () => {
     await expect(
       advanceWorkflow(client, 'proj', { task_id: 'B-1', activity: 'unparking' }),
     ).rejects.toThrow(/stale/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// B-1526 — advance_workflow refuses to move a ticket past a pending acceptance event
+// ---------------------------------------------------------------------------
+
+const B1526_TRANSITIONS = [
+  ...TRANSITIONS,
+  { from_state: 'Decomposed', activity: 'revising-decomposing', to_state: 'Clarified' },
+];
+
+type EventRead =
+  | { kind: 'row'; reason: string; pending_activity: string | null }
+  | { kind: 'error' }
+  | { kind: 'null' }
+  | { kind: 'throw' };
+
+function pendingClient(currentState: string | null, pointer: string | null, event: EventRead, parkedFrom: string | null = null) {
+  const updateSpy = vi.fn((payload: Record<string, unknown>) => ({
+    eq: () => ({
+      eq: () => ({
+        select: () => ({ single: () => Promise.resolve({ data: { id: 'uuid-B-1', ...payload }, error: null }) }),
+      }),
+    }),
+  }));
+  const eventSelect = vi.fn();
+  const client = {
+    from(table: string) {
+      if (table === 'workflow_transitions') {
+        return { select: () => Promise.resolve({ data: B1526_TRANSITIONS, error: null }) };
+      }
+      if (table === 'pending_acceptance_events') {
+        return {
+          select: (cols: string) => {
+            eventSelect(cols);
+            return {
+              eq: (_col: string, _val: string) => ({
+                maybeSingle: () => {
+                  if (event.kind === 'throw') return Promise.reject(new Error('network down'));
+                  if (event.kind === 'error') return Promise.resolve({ data: null, error: { message: 'permission denied' } });
+                  if (event.kind === 'null') return Promise.resolve({ data: null, error: null });
+                  return Promise.resolve({ data: { reason: event.reason, pending_activity: event.pending_activity }, error: null });
+                },
+              }),
+            };
+          },
+        };
+      }
+      if (table === 'tasks') {
+        return {
+          select: () => ({
+            eq: () => ({
+              eq: () => ({
+                single: () =>
+                  Promise.resolve({
+                    data: { workflow_state: currentState, stale: false, parked_from: parkedFrom, pending_acceptance_event_id: pointer },
+                    error: null,
+                  }),
+              }),
+            }),
+          }),
+          update: updateSpy,
+        };
+      }
+      throw new Error(`unexpected table ${table}`);
+    },
+  } as unknown as import('@supabase/supabase-js').SupabaseClient;
+  return { client, updateSpy, eventSelect };
+}
+
+const EV = 'ev-1526';
+const REMEDY =
+  'apply it with consume_acceptance_event (or consume_pending_acceptance_event); advance_workflow cannot move a ticket past an unconsumed acceptance.';
+
+describe('B-1526: advanceWorkflow pending-acceptance refusal', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  const REFUSED: Array<[string, string | null]> = [
+    ['clarifying', 'Proposed'],
+    ['decomposing', 'Clarified'],
+    ['designing', 'Decomposed'],
+    ['planning', 'Designed'],
+    ['building', 'Planned'],
+    ['deploying', 'Built'],
+    ['verifying', 'Deployed'],
+    ['proposing', 'Captured'],
+    ['capturing', null],
+  ];
+
+  it.each(REFUSED)('refuses %s with the full message and issues no tasks update', async (activity, state) => {
+    const { client, updateSpy, eventSelect } = pendingClient(state, EV, {
+      kind: 'row',
+      reason: 'design-decision-draft',
+      pending_activity: 'designing',
+    });
+    await expect(advanceWorkflow(client, 'proj', { task_id: 'B-1', activity })).rejects.toThrow(
+      `Task has a pending acceptance event ${EV} (reason design-decision-draft, activity designing) — ${REMEDY}`,
+    );
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(eventSelect).toHaveBeenCalledTimes(1);
+    expect(eventSelect).toHaveBeenCalledWith('reason, pending_activity');
+  });
+
+  it("names activity 'none' when the event has no pending_activity", async () => {
+    const { client, updateSpy } = pendingClient('Planned', EV, { kind: 'row', reason: 'plan-review', pending_activity: null });
+    await expect(advanceWorkflow(client, 'proj', { task_id: 'B-1', activity: 'building' })).rejects.toThrow(
+      `Task has a pending acceptance event ${EV} (reason plan-review, activity none) — ${REMEDY}`,
+    );
+    expect(updateSpy).not.toHaveBeenCalled();
+  });
+
+  const EXEMPT: Array<[string, string, string]> = [
+    ['revising-decomposing', 'Decomposed', 'Clarified'],
+    ['revising-designing', 'Planned', 'Designed'],
+    ['parking', 'Planned', 'Parked'],
+    ['cancelling', 'Planned', 'Cancelled'],
+    ['researching', 'Designed', 'Designed'],
+    ['unparking', 'Parked', 'Designed'],
+  ];
+
+  it.each(EXEMPT)('lets exempt %s proceed', async (activity, state, expected) => {
+    const { client, updateSpy, eventSelect } = pendingClient(
+      state,
+      EV,
+      { kind: 'row', reason: 'design-decision-draft', pending_activity: 'designing' },
+      'Designed',
+    );
+    const res = await advanceWorkflow(client, 'proj', { task_id: 'B-1', activity });
+    expect(res.to_state).toBe(expected);
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(eventSelect).not.toHaveBeenCalled();
+  });
+
+  it('keeps fast-forwarding on its own existing message', async () => {
+    const { client, updateSpy, eventSelect } = pendingClient('Designed', EV, {
+      kind: 'row',
+      reason: 'design-decision-draft',
+      pending_activity: 'designing',
+    });
+    await expect(advanceWorkflow(client, 'proj', { task_id: 'B-1', activity: 'fast-forwarding' })).rejects.toThrow(
+      'Consume completing acceptance payload before fast-forwarding',
+    );
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(eventSelect).not.toHaveBeenCalled();
+  });
+
+  it.each(['error', 'null', 'throw'] as const)('falls back to the id-only message when the event read is %s', async (kind) => {
+    const { client, updateSpy } = pendingClient('Planned', EV, { kind } as EventRead);
+    const err = await advanceWorkflow(client, 'proj', { task_id: 'B-1', activity: 'building' }).catch((e: Error) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toBe(`Task has a pending acceptance event ${EV} — ${REMEDY}`);
+    expect(updateSpy).not.toHaveBeenCalled();
+  });
+
+  it('leaves behaviour unchanged with no pointer (building proceeds)', async () => {
+    const { client, updateSpy, eventSelect } = pendingClient('Planned', null, { kind: 'null' });
+    const res = await advanceWorkflow(client, 'proj', { task_id: 'B-1', activity: 'building' });
+    expect(res.to_state).toBe('Built');
+    expect(updateSpy).toHaveBeenCalledWith({ workflow_state: 'Built', workflow_activity: 'building' });
+    expect(eventSelect).not.toHaveBeenCalled();
+  });
+
+  it('isPendingAcceptanceExempt is a pure predicate over the exempt set', () => {
+    for (const a of ['revising-designing', 'revising-building', 'parking', 'cancelling', 'researching', 'unparking']) {
+      expect(isPendingAcceptanceExempt(a)).toBe(true);
+    }
+    for (const a of ['building', 'clarifying', 'capturing', 'fast-forwarding', 'verifying']) {
+      expect(isPendingAcceptanceExempt(a)).toBe(false);
+    }
   });
 });
 
