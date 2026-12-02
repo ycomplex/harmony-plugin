@@ -431,7 +431,13 @@ Repeat the following until a **TERMINAL** or **PAUSE** condition is reached (see
        echoed `checklist_item` entries in `items` rather than an open re-dictation ask.
      Once the owning gate's materialization is confirmed done, call
      `mcp__harmony__consume_acceptance_event({ event_id: <from the payload-unrecognized result> })`
-     directly to commit the deferred advance, then go back to step 1.
+     directly to commit the deferred advance, then go back to step 1. Never use `advance_workflow` to
+     move the ticket past a pending acceptance: since B-1526 it refuses with "Task has a pending
+     acceptance event <id> (reason …, activity …) — apply it with consume_acceptance_event …". That
+     refusal is expected; the remedy is `consume_acceptance_event`. If the ticket was already moved into
+     the event's target state by hand, `consume_acceptance_event` clears the event without a state
+     change; on a database without the B-1526 migration it still raises "no transition from … via …
+     (event …)", and the operator's repair is then the only way out.
    - **throws `decision-only guard blocked`** (B-833) → the tool has filed a worker-question round and
      left the event pending: surface the round and pause (a clean elicitation pause); once the human has
      answered "drop the proposal", re-run with `skip_blocked_label_add: true`.
