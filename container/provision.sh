@@ -641,6 +641,38 @@ case "$MODE" in
         RESUME_SESSION_FILE=""
       fi
     fi
+    # B-1527: the token ceiling, after the byte guard (Claude legs only). Measures the prior session's
+    # context in tokens; only a literal `skip ` verdict starts fresh — any other answer resumes as before.
+    B1527_SKIP=""
+    if [ "${AGENT_ID:-claude-code}" = "claude-code" ] && [ -n "$RESUME_SESSION_ID" ] && [ -f "$RESUME_SESSION_FILE" ]; then
+      B1527_PATH="same-conduction"
+      if [ -n "$EXTERNAL_RESUME_ID" ] && [ "$RESUME_SESSION_ID" = "$EXTERNAL_RESUME_ID" ]; then
+        B1527_PATH="cross-conduction"
+      fi
+      B1527_OUT="$(node "$PLUGIN_DIR/dist/bin/harmony.js" session resume-guard "$RESUME_SESSION_FILE" --path "$B1527_PATH")" || true
+      if [[ "$B1527_OUT" == "skip "* ]]; then
+        echo "B-1527: resumable session $RESUME_SESSION_ID is over the resume context ceiling ($B1527_OUT) — starting fresh instead of resuming." >&2
+        B1527_SKIP="${B1527_OUT#skip } $B1527_PATH"
+        RESUME_SESSION_ID=""
+        RESUME_SESSION_FILE=""
+      fi
+    fi
+    # B-1527: ONE ticket comment when a resume was skipped — this block's skip, else the entrypoint's
+    # (HARMONY_RESUME_SKIPPED); never both. Best effort: a failed post never stops the leg.
+    B1527_NOTE="${B1527_SKIP:-${HARMONY_RESUME_SKIPPED:-}}"
+    if [ -n "$B1527_NOTE" ]; then
+      B1527_TICKET="${TICKET:-}"
+      if [ -z "$B1527_TICKET" ] && [[ "$PROMPT" =~ harmony-conduct[[:space:]]+([A-Za-z][A-Za-z0-9]*-[0-9]+) ]]; then
+        B1527_TICKET="${BASH_REMATCH[1]}"
+      fi
+      read -r B1527_TOKENS B1527_CEILING B1527_SOURCE B1527_NOTE_PATH <<<"$B1527_NOTE" || true
+      if [ -n "$B1527_TICKET" ]; then
+        node "$PLUGIN_DIR/dist/bin/harmony.js" session skip-note --ticket "$B1527_TICKET" --tokens "${B1527_TOKENS:-0}" \
+          --ceiling "${B1527_CEILING:-0}" --source "${B1527_SOURCE:-default}" --path "${B1527_NOTE_PATH:-same-conduction}" || true
+      else
+        echo "B-1527: session resume skipped but no ticket is known for this leg — no ticket comment posted." >&2
+      fi
+    fi
     # B-1148: the same guard for a Codex leg — the rollout file's size against the Codex catalog
     # row's budget for the model this leg will run on (`context-budget --agent codex`).
     if [ "${AGENT_ID:-claude-code}" = "codex" ] && [ -n "$RESUME_SESSION_ID" ] && [ -n "$CODEX_CURRENT_MODEL" ] && [ -f "$RESUME_SESSION_FILE" ]; then

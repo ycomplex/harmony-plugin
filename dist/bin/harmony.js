@@ -46058,7 +46058,7 @@ async function reviveParkedTicketIfNeeded(client, projectId, userId, taskId, arg
 }
 
 // src/config/run-config.ts
-var SessionResumeSchema = external_exports.object({ enabled: external_exports.boolean() }).optional();
+var SessionResumeSchema = external_exports.object({ enabled: external_exports.boolean(), max_context_tokens: external_exports.unknown().optional() }).optional();
 var NoteSchema = external_exports.string().optional();
 var ModelSchema = external_exports.object({
   default: external_exports.string().optional(),
@@ -46090,6 +46090,26 @@ var RunConfigSchema = external_exports.object({
   agent: external_exports.unknown().optional()
 }).passthrough();
 var EMPTY_RUN_CONFIG = {};
+var DEFAULT_RESUME_CEILING_TOKENS = 4e5;
+function getResumeCeiling(runConfig) {
+  const sr = runConfig?.session_resume;
+  const raw = sr && typeof sr === "object" ? sr.max_context_tokens : void 0;
+  if (raw === void 0) return { tokens: DEFAULT_RESUME_CEILING_TOKENS, source: "default" };
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0 && Number.isInteger(raw)) {
+    return { tokens: raw, source: "run-override" };
+  }
+  let shown;
+  try {
+    shown = JSON.stringify(raw) ?? String(raw);
+  } catch {
+    shown = String(raw);
+  }
+  return {
+    tokens: DEFAULT_RESUME_CEILING_TOKENS,
+    source: "default",
+    warning: `session_resume.max_context_tokens ${shown} is not a positive integer; using the default ${DEFAULT_RESUME_CEILING_TOKENS}`
+  };
+}
 function isFastTrackEnabled(runConfig) {
   return runConfig.fast_track === true;
 }
@@ -46141,6 +46161,19 @@ function getRunConfig(env2 = process.env, deps = {}) {
     return RunConfigSchema.parse(JSON.parse(decoded));
   }
   return EMPTY_RUN_CONFIG;
+}
+function getResumeCeilingFromEnv(env2 = process.env, deps = {}) {
+  let runConfig;
+  try {
+    runConfig = getRunConfig(env2, deps);
+  } catch (err) {
+    return {
+      tokens: DEFAULT_RESUME_CEILING_TOKENS,
+      source: "default",
+      warning: `run_config unreadable (${err?.message?.split("\n")[0] ?? "error"}); using the default ${DEFAULT_RESUME_CEILING_TOKENS}`
+    };
+  }
+  return getResumeCeiling(runConfig);
 }
 async function resolveRunConfigFromConduction(client, conductionId) {
   if (!client || !conductionId) return null;
@@ -76651,6 +76684,184 @@ function registerModelCommands(program3) {
   });
 }
 
+// src/tools/session-context.ts
+import { openSync as openSync4, readSync as readSync2, fstatSync as fstatSync2, closeSync as closeSync4 } from "node:fs";
+var DEFAULT_SESSION_SCAN_BYTES = 64 * 1024 * 1024;
+var DEFAULT_CHUNK_BYTES = 1024 * 1024;
+function finiteNonNeg(v2) {
+  return typeof v2 === "number" && Number.isFinite(v2) && v2 >= 0 ? v2 : void 0;
+}
+function classifyLine(line2) {
+  if (!line2.includes('"assistant"') && !line2.includes("compact_boundary")) return null;
+  let rec;
+  try {
+    rec = JSON.parse(line2);
+  } catch {
+    return null;
+  }
+  if (!rec || typeof rec !== "object") return null;
+  const r = rec;
+  if (r.type === "system" && r.subtype === "compact_boundary") {
+    const meta = r.compactMetadata && typeof r.compactMetadata === "object" ? r.compactMetadata : {};
+    const out2 = { status: "compacted" };
+    const pre = finiteNonNeg(meta.preTokens);
+    const post2 = finiteNonNeg(meta.postTokens);
+    if (pre !== void 0) out2.preTokens = pre;
+    if (post2 !== void 0) out2.postTokens = post2;
+    return out2;
+  }
+  if (r.type !== "assistant") return null;
+  if (r.isSidechain === true) return null;
+  const msg = r.message;
+  if (!msg || typeof msg !== "object") return null;
+  const m = msg;
+  if (m.model === "<synthetic>") return null;
+  const usage = m.usage;
+  if (!usage || typeof usage !== "object") return null;
+  const u = usage;
+  const input = finiteNonNeg(u.input_tokens);
+  const cacheRead = finiteNonNeg(u.cache_read_input_tokens);
+  const cacheCreate = finiteNonNeg(u.cache_creation_input_tokens);
+  if (input === void 0 && cacheRead === void 0 && cacheCreate === void 0) return null;
+  const tokens = (input ?? 0) + (cacheRead ?? 0) + (cacheCreate ?? 0);
+  if (tokens <= 0) return null;
+  const out = { status: "measured", tokens };
+  if (typeof r.timestamp === "string") out.timestamp = r.timestamp;
+  return out;
+}
+function measureSessionContext(path5, opts = {}) {
+  const maxScan = opts.maxScanBytes ?? DEFAULT_SESSION_SCAN_BYTES;
+  const chunkSize = Math.max(1, opts.chunkBytes ?? DEFAULT_CHUNK_BYTES);
+  let fd;
+  try {
+    try {
+      fd = openSync4(path5, "r");
+    } catch (err) {
+      const code = err.code;
+      return { status: "unmeasured", reason: code === "ENOENT" ? "missing-file" : `unreadable (${code ?? "error"})` };
+    }
+    const size = fstatSync2(fd).size;
+    if (size === 0) return { status: "unmeasured", reason: "empty-file" };
+    const readLine = (from, to) => {
+      if (to <= from) return null;
+      const buf = Buffer.alloc(to - from);
+      readSync2(fd, buf, 0, buf.length, from);
+      const line2 = buf.toString("utf8").trim();
+      return line2 ? classifyLine(line2) : null;
+    };
+    let pos = size;
+    let scanned = 0;
+    let lineEnd = size;
+    while (pos > 0) {
+      if (scanned >= maxScan) return { status: "unmeasured", reason: "scan-bound" };
+      const len = Math.min(chunkSize, pos, maxScan - scanned);
+      pos -= len;
+      scanned += len;
+      const buf = Buffer.alloc(len);
+      readSync2(fd, buf, 0, len, pos);
+      for (let i = buf.lastIndexOf(10); i >= 0; i = i > 0 ? buf.lastIndexOf(10, i - 1) : -1) {
+        const nl = pos + i;
+        const v2 = readLine(nl + 1, lineEnd);
+        if (v2) return v2;
+        lineEnd = nl;
+      }
+    }
+    const first = readLine(0, lineEnd);
+    if (first) return first;
+    return { status: "unmeasured", reason: "no-qualifying-record" };
+  } catch (err) {
+    return { status: "unmeasured", reason: `error (${err?.message ?? "unknown"})` };
+  } finally {
+    if (fd !== void 0) {
+      try {
+        closeSync4(fd);
+      } catch {
+      }
+    }
+  }
+}
+
+// src/cli/commands/session.ts
+function normalizePath(p) {
+  return p === "cross-conduction" ? "cross-conduction" : "same-conduction";
+}
+function describeMeasurement(m) {
+  if (m.status === "measured") return `${m.tokens} tokens`;
+  if (m.status === "compacted") {
+    const parts = [];
+    if (m.preTokens !== void 0) parts.push(`pre ${m.preTokens}`);
+    if (m.postTokens !== void 0) parts.push(`post ${m.postTokens}`);
+    return parts.length ? `compacted (${parts.join(", ")} tokens)` : "compacted";
+  }
+  return `unmeasured (${m.reason})`;
+}
+function formatKTokens(n) {
+  return `${Math.round(n / 1e3)}K`;
+}
+function skipNoteText(opts) {
+  const src = opts.source === "run-override" ? "run override" : "default";
+  return `Session resume skipped (${opts.path}): the prior session's context was ${formatKTokens(opts.tokens)} tokens, over the ${formatKTokens(opts.ceiling)} ceiling (${src}). This leg started fresh from the ticket.`;
+}
+function registerSessionCommands(program3) {
+  const session = program3.command("session").description(
+    "Worker-side session-resume accessors (B-1527): the context-ceiling guard and its ticket note."
+  );
+  session.command("resume-guard").description(
+    `Measure a prior session file's context in tokens and compare it with the run's ceiling. Prints "resume" or "skip <tokens> <ceiling> <source>"; always exits 0.`
+  ).argument("<file>", "Path to the prior session JSONL").option("--path <kind>", "same-conduction | cross-conduction", "same-conduction").action((file, opts) => {
+    const path5 = normalizePath(opts.path);
+    try {
+      const ceiling = getResumeCeilingFromEnv();
+      const m = measureSessionContext(file);
+      const skip = m.status === "measured" && m.tokens > ceiling.tokens;
+      const warning = ceiling.warning ? `; warning: ${ceiling.warning}` : "";
+      process.stderr.write(
+        `B-1527 resume-guard (${path5}): prior session ${describeMeasurement(m)}, ceiling ${ceiling.tokens} (${ceiling.source})${warning} \u2014 ${skip ? "skip (start fresh)" : "resume"}
+`
+      );
+      if (skip && m.status === "measured") {
+        console.log(`skip ${m.tokens} ${ceiling.tokens} ${ceiling.source}`);
+      } else {
+        console.log("resume");
+      }
+    } catch (err) {
+      process.stderr.write(
+        `B-1527 resume-guard (${path5}): internal error (${err?.message ?? "unknown"}) \u2014 resume
+`
+      );
+      console.log("resume");
+    }
+    process.exit(0);
+  });
+  session.command("skip-note").description("Post the one ticket comment that says a session resume was skipped (best effort; exits 0).").requiredOption("--ticket <id>", "Ticket (B-123)").requiredOption("--tokens <n>", "Measured context tokens").requiredOption("--ceiling <n>", "Ceiling tokens").option("--source <source>", "default | run-override", "default").option("--path <kind>", "same-conduction | cross-conduction", "same-conduction").action(
+    async (opts) => {
+      try {
+        const tokens = Number(opts.tokens);
+        const ceiling = Number(opts.ceiling);
+        if (!Number.isFinite(tokens) || !Number.isFinite(ceiling)) {
+          throw new Error(`--tokens/--ceiling must be numbers (got ${opts.tokens} / ${opts.ceiling})`);
+        }
+        const content = skipNoteText({
+          path: normalizePath(opts.path),
+          tokens,
+          ceiling,
+          source: opts.source === "run-override" ? "run-override" : "default"
+        });
+        const ctx = await getAuthenticatedContext();
+        await addComment(ctx.client, ctx.projectId, ctx.userId, { task_id: opts.ticket, content });
+        process.stderr.write(`B-1527 skip-note: commented on ${opts.ticket}
+`);
+      } catch (err) {
+        process.stderr.write(
+          `B-1527 skip-note: could not comment on ${opts.ticket} (${err?.message ?? "unknown"}) \u2014 continuing
+`
+        );
+      }
+      process.exit(0);
+    }
+  );
+}
+
 // src/agents/launch-routing.ts
 var REFUSAL_PREFIX = "Refusing to start:";
 function resolveLaunchAdapter(runConfig) {
@@ -81280,6 +81491,7 @@ registerDownloadCommands(program2);
 registerConductorCommands(program2);
 registerConductorLogsCommand(program2);
 registerModelCommands(program2);
+registerSessionCommands(program2);
 registerAgentCommands(program2);
 registerLegCostCommands(program2);
 registerLegOutputCommands(program2);

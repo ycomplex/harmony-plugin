@@ -47449,7 +47449,7 @@ async function reviveParkedTicketIfNeeded(client, projectId, userId, taskId, arg
 }
 
 // src/config/run-config.ts
-var SessionResumeSchema = external_exports.object({ enabled: external_exports.boolean() }).optional();
+var SessionResumeSchema = external_exports.object({ enabled: external_exports.boolean(), max_context_tokens: external_exports.unknown().optional() }).optional();
 var NoteSchema = external_exports.string().optional();
 var ModelSchema = external_exports.object({
   default: external_exports.string().optional(),

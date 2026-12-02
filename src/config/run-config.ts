@@ -41,7 +41,11 @@ import { getConduction } from '../tools/conduction-record.js';
  *  demonstrates the current ticket decision wins over a stale resumed transcript. A human flips it
  *  on via a conduction row's `run_config.session_resume.enabled` once that case is proven — there
  *  is no code-level default-true fallback anywhere in this ticket's implementation. */
-const SessionResumeSchema = z.object({ enabled: z.boolean() }).optional();
+// B-1527: `max_context_tokens` is read leniently (z.unknown) so a bad value never invalidates the
+// whole run_config; getResumeCeiling validates it and falls back to the default with a warning.
+const SessionResumeSchema = z
+  .object({ enabled: z.boolean(), max_context_tokens: z.unknown().optional() })
+  .optional();
 
 /** B-743: the free-text operator note — a per-run steering instruction the human types into the
  *  Conduct dialog's "Run options" surface (web-side; the plugin-side half this ticket ships).
@@ -147,6 +151,39 @@ export const EMPTY_RUN_CONFIG: RunConfig = {};
  *  (see getRunConfig), so by the time a RunConfig value reaches this accessor it is trusted. */
 export function isSessionResumeEnabled(runConfig: RunConfig): boolean {
   return runConfig.session_resume?.enabled === true;
+}
+
+/** B-1527: the default context ceiling, in tokens, above which a prior session is not resumed. */
+export const DEFAULT_RESUME_CEILING_TOKENS = 400_000;
+
+export interface ResumeCeiling {
+  tokens: number;
+  source: 'default' | 'run-override';
+  warning?: string;
+}
+
+/** B-1527: the resume context ceiling for this run. `session_resume.max_context_tokens` overrides
+ *  the default when it is a positive integer; any other present value falls back to the default
+ *  with a warning; absent → the default. Never throws. */
+export function getResumeCeiling(runConfig: RunConfig | null | undefined): ResumeCeiling {
+  const sr = (runConfig as { session_resume?: { max_context_tokens?: unknown } } | null | undefined)
+    ?.session_resume;
+  const raw = sr && typeof sr === 'object' ? sr.max_context_tokens : undefined;
+  if (raw === undefined) return { tokens: DEFAULT_RESUME_CEILING_TOKENS, source: 'default' };
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0 && Number.isInteger(raw)) {
+    return { tokens: raw, source: 'run-override' };
+  }
+  let shown: string;
+  try {
+    shown = JSON.stringify(raw) ?? String(raw);
+  } catch {
+    shown = String(raw);
+  }
+  return {
+    tokens: DEFAULT_RESUME_CEILING_TOKENS,
+    source: 'default',
+    warning: `session_resume.max_context_tokens ${shown} is not a positive integer; using the default ${DEFAULT_RESUME_CEILING_TOKENS}`,
+  };
 }
 
 /** B-1073: is fast-track enabled for this run_config payload? Defaults to `false` — an absent
@@ -287,6 +324,25 @@ export function getRunConfig(
   }
 
   return EMPTY_RUN_CONFIG;
+}
+
+/** B-1527: the resume ceiling from this worker's launch run_config (getRunConfig's env sources).
+ *  Never throws: an unreadable or malformed run_config yields the default with a warning. */
+export function getResumeCeilingFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+  deps: GetRunConfigDeps = {},
+): ResumeCeiling {
+  let runConfig: RunConfig;
+  try {
+    runConfig = getRunConfig(env, deps);
+  } catch (err) {
+    return {
+      tokens: DEFAULT_RESUME_CEILING_TOKENS,
+      source: 'default',
+      warning: `run_config unreadable (${(err as Error)?.message?.split('\n')[0] ?? 'error'}); using the default ${DEFAULT_RESUME_CEILING_TOKENS}`,
+    };
+  }
+  return getResumeCeiling(runConfig);
 }
 
 // =================================================================================================
