@@ -313,6 +313,43 @@ describe('provision.sh: B-916 per-invocation cost capture', () => {
     expect(attempt['leg-key']).toBe(fallback['leg-key']); // ONE leg, two invocations
   });
 
+  it('B-1528: passes --resumed --started-at <ISO UTC> for the resume attempt ONLY — never for its cold fallback or a cold start', () => {
+    const resumeEnv = {
+      HARMONY_RUN_CONFIG_JSON: Buffer.from(JSON.stringify({ session_resume: { enabled: true } })).toString('base64'),
+    };
+    const h = runBlock({
+      session: 'sess-old',
+      env: resumeEnv,
+      claudeBody: [
+        'if printf \'%s\\n\' "$@" | grep -q -- --resume; then',
+        '  echo "attach failed" >&2',
+        '  exit 3',
+        'fi',
+        `echo '${resultEnvelope('cold fallback did the work')}'`,
+        'exit 0',
+      ],
+    });
+    const [attempt, fallback] = recordCalls(h);
+    expect(attempt).toContain('--resumed');
+    const startedAt = attempt[attempt.indexOf('--started-at') + 1];
+    expect(startedAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    expect(fallback).not.toContain('--resumed');
+    expect(fallback).not.toContain('--started-at');
+
+    const resumedOk = runBlock({
+      session: 'sess-old',
+      env: resumeEnv,
+      claudeBody: [`echo '${resultEnvelope('resumed and did the work')}'`, 'exit 0'],
+    });
+    const only = recordCalls(resumedOk);
+    expect(only).toHaveLength(1);
+    expect(only[0]).toContain('--resumed');
+
+    const cold = runBlock({ claudeBody: [`echo '${resultEnvelope('done')}'`, 'exit 0'] });
+    expect(recordCalls(cold)[0]).not.toContain('--resumed');
+    expect(recordCalls(cold)[0]).not.toContain('--started-at');
+  });
+
   it('records the actual model for the one-shot leg before the daemon relaunches on the requested model (B-1050)', () => {
     const h = runBlock({
       env: { HARMONY_MODEL: 'claude-sonnet-5' },
