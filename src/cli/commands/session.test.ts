@@ -1,10 +1,11 @@
 // B-1527: `harmony session resume-guard` and `harmony session skip-note` — both best effort, both exit 0.
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll, type MockInstance } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, appendFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Command } from 'commander';
 import { registerSessionCommands, skipNoteText } from './session.js';
+import { DEFAULT_SESSION_SCAN_BYTES, scanSessionSince } from '../../tools/session-context.js';
 
 const authMock = vi.hoisted(() => ({ getAuthenticatedContext: vi.fn() }));
 vi.mock('../auth.js', () => authMock);
@@ -251,4 +252,21 @@ describe('harmony session prompt-choice / record-injection / injections (B-1534)
     expect(await run(['session', 'injections', '/nonexistent/b1534/s.jsonl'])).toBe(0);
     expect(out()).toBe('unreadable missing-file');
   });
+
+  it('injections reads the whole file: an injection beyond the default 64 MiB scan bound is counted', async () => {
+    const d = mkdtempSync(join(tmpdir(), 'b1534-cli-big-'));
+    dirs.push(d);
+    const p = join(d, 'big.jsonl');
+    // ~65 MiB of ordinary records BEFORE the injection, so a default-bounded forward read stops first.
+    const pad = JSON.stringify({ type: 'assistant', message: { content: 'x'.repeat(1000) } }) + '\n';
+    const block = pad.repeat(Math.ceil((1024 * 1024) / pad.length));
+    writeFileSync(p, '');
+    for (let i = 0; i < 65; i++) appendFileSync(p, block);
+    appendFileSync(p, JSON.stringify(injection) + '\n' + JSON.stringify({ type: 'system', subtype: 'compact_boundary' }) + '\n');
+    expect(statSync(p).size).toBeGreaterThan(DEFAULT_SESSION_SCAN_BYTES);
+    // The default bound cuts this file off; the CLI does not.
+    expect(scanSessionSince(p, 0)).toEqual({ status: 'unreadable', reason: 'scan-bound' });
+    expect(await run(['session', 'injections', p])).toBe(0);
+    expect(out()).toBe('injections=1 compacted_after_injection=true');
+  }, 30000);
 });

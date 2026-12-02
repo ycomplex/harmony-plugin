@@ -48,6 +48,8 @@ export interface MeasureSessionContextOptions {
 
 export const DEFAULT_SESSION_SCAN_BYTES = 64 * 1024 * 1024;
 const DEFAULT_CHUNK_BYTES = 1024 * 1024;
+/** A `maxScanBytes` that reads the whole file (the forward scan only; never the launch decision). */
+export const UNBOUNDED_SCAN = Number.POSITIVE_INFINITY;
 
 function finiteNonNeg(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
@@ -117,24 +119,25 @@ function classifyLine(line: string): SessionContextResult | null {
 type ScanEnd = 'stopped' | 'start-of-file' | 'scan-bound';
 
 /** Open `path` and hand its descriptor and size to `body`; the missing / unreadable / empty / thrown
- *  cases become `unmeasured`, and the descriptor is always closed. Shared by both reads. */
-function withSessionFile(
+ *  cases become `fail(reason)`, and the descriptor is always closed. Shared by every read here. */
+function withSessionFile<T>(
   path: string,
-  body: (fd: number, size: number) => SessionContextResult,
-): SessionContextResult {
+  fail: (reason: string) => T,
+  body: (fd: number, size: number) => T,
+): T {
   let fd: number | undefined;
   try {
     try {
       fd = openSync(path, 'r');
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
-      return { status: 'unmeasured', reason: code === 'ENOENT' ? 'missing-file' : `unreadable (${code ?? 'error'})` };
+      return fail(code === 'ENOENT' ? 'missing-file' : `unreadable (${code ?? 'error'})`);
     }
     const size = fstatSync(fd).size;
-    if (size === 0) return { status: 'unmeasured', reason: 'empty-file' };
+    if (size === 0) return fail('empty-file');
     return body(fd, size);
   } catch (err) {
-    return { status: 'unmeasured', reason: `error (${(err as Error)?.message ?? 'unknown'})` };
+    return fail(`error (${(err as Error)?.message ?? 'unknown'})`);
   } finally {
     if (fd !== undefined) {
       try {
@@ -145,6 +148,8 @@ function withSessionFile(
     }
   }
 }
+
+const unmeasured = (reason: string): SessionContextResult => ({ status: 'unmeasured', reason });
 
 /** Walk the file's non-blank lines from the LAST to the first, in chunks, calling `visit` on each
  *  trimmed line until it returns true ('stopped'). At most `maxScan` bytes are read from the end; a
@@ -189,7 +194,7 @@ export function measureSessionContext(
   path: string,
   opts: MeasureSessionContextOptions = {},
 ): SessionContextResult {
-  return withSessionFile(path, (fd, size) => {
+  return withSessionFile(path, unmeasured, (fd, size) => {
     let found: SessionContextResult | null = null;
     const end = scanLinesBackward(fd, size, opts, (line) => {
       found = classifyLine(line);
@@ -217,7 +222,7 @@ export function measureSessionContextAtOrAfter(
 ): SessionContextResult {
   const sinceMs = typeof sinceIso === 'string' ? Date.parse(sinceIso) : NaN;
   if (!Number.isFinite(sinceMs)) return { status: 'unmeasured', reason: 'invalid-since' };
-  return withSessionFile(path, (fd, size) => {
+  return withSessionFile(path, unmeasured, (fd, size) => {
     let earliest: SessionContextResult | null = null;
     const end = scanLinesBackward(fd, size, opts, (line) => {
       const r = parseRecord(line, false);
@@ -285,30 +290,54 @@ function injectionArgs(text: string): string | undefined {
   return m ? m[1].trim() : undefined;
 }
 
+/** Walk the file's lines FORWARD from byte `start`, in chunks, calling `visit` on each line's raw
+ *  bytes (the last line may lack its newline). At most `maxScanBytes` bytes are read from `start`
+ *  (default 64 MiB; `Number.POSITIVE_INFINITY` = the whole file); reaching the bound before the end of
+ *  the file → 'scan-bound', and the lines past it are never visited. */
+function scanLinesForward(
+  fd: number,
+  size: number,
+  start0: number,
+  opts: MeasureSessionContextOptions,
+  visit: (bytes: Buffer) => void,
+): 'end-of-file' | 'scan-bound' {
+  const maxScan = opts.maxScanBytes ?? DEFAULT_SESSION_SCAN_BYTES;
+  const chunkSize = Math.max(1, opts.chunkBytes ?? DEFAULT_CHUNK_BYTES);
+  let pos = start0;
+  let carry: Buffer = Buffer.alloc(0);
+  while (pos < size) {
+    if (pos - start0 >= maxScan) return 'scan-bound';
+    const len = Math.min(chunkSize, size - pos, maxScan - (pos - start0));
+    const buf = Buffer.alloc(len);
+    const n = readSync(fd, buf, 0, len, pos);
+    if (n <= 0) break;
+    pos += n;
+    const data = carry.length ? Buffer.concat([carry, buf.subarray(0, n)]) : buf.subarray(0, n);
+    let start = 0;
+    for (let nl = data.indexOf(0x0a, start); nl >= 0; nl = data.indexOf(0x0a, start)) {
+      visit(data.subarray(start, nl));
+      start = nl + 1;
+    }
+    carry = Buffer.from(data.subarray(start));
+  }
+  if (carry.length) visit(carry);
+  return 'end-of-file';
+}
+
+const unreadable = (reason: string): SessionScanResult => ({ status: 'unreadable', reason });
+
 export function scanSessionSince(
   path: string,
   offset: number,
   opts: MeasureSessionContextOptions = {},
 ): SessionScanResult {
   const start0 = Number.isFinite(offset) && offset > 0 ? Math.floor(offset) : 0;
-  const maxScan = opts.maxScanBytes ?? DEFAULT_SESSION_SCAN_BYTES;
-  const chunkSize = Math.max(1, opts.chunkBytes ?? DEFAULT_CHUNK_BYTES);
-  let fd: number | undefined;
-  try {
-    try {
-      fd = openSync(path, 'r');
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      return { status: 'unreadable', reason: code === 'ENOENT' ? 'missing-file' : `unreadable (${code ?? 'error'})` };
-    }
-    const size = fstatSync(fd).size;
-    if (size === 0) return { status: 'unreadable', reason: 'empty-file' };
-    if (start0 > size) return { status: 'unreadable', reason: 'offset-past-end' };
-
+  return withSessionFile(path, unreadable, (fd, size) => {
+    if (start0 > size) return unreadable('offset-past-end');
     let injections = 0;
     let compactedAfterInjection = false;
     let lastInjectionArgs: string | undefined;
-    const handle = (bytes: Buffer): void => {
+    const end = scanLinesForward(fd, size, start0, opts, (bytes) => {
       const line = bytes.toString('utf8').trim();
       if (!line) return;
       if (!line.includes('compact_boundary') && !line.includes(INJECTION_PREFIX)) return; // cheap pre-filter
@@ -329,43 +358,16 @@ export function scanSessionSince(
         injections += 1;
         lastInjectionArgs = injectionArgs(text) ?? lastInjectionArgs;
       }
-    };
-
-    let pos = start0;
-    let carry: Buffer = Buffer.alloc(0);
-    while (pos < size) {
-      if (pos - start0 >= maxScan) return { status: 'unreadable', reason: 'scan-bound' };
-      const len = Math.min(chunkSize, size - pos, maxScan - (pos - start0));
-      const buf = Buffer.alloc(len);
-      const n = readSync(fd, buf, 0, len, pos);
-      if (n <= 0) break;
-      pos += n;
-      const data = carry.length ? Buffer.concat([carry, buf.subarray(0, n)]) : buf.subarray(0, n);
-      let start = 0;
-      for (let nl = data.indexOf(0x0a, start); nl >= 0; nl = data.indexOf(0x0a, start)) {
-        handle(data.subarray(start, nl));
-        start = nl + 1;
-      }
-      carry = Buffer.from(data.subarray(start));
-    }
-    if (carry.length) handle(carry);
+    });
+    if (end === 'scan-bound') return unreadable('scan-bound');
     const out: SessionScanResult = { status: 'ok', injections, compactedAfterInjection };
     if (lastInjectionArgs !== undefined) out.lastInjectionArgs = lastInjectionArgs;
     return out;
-  } catch (err) {
-    return { status: 'unreadable', reason: `error (${(err as Error)?.message ?? 'unknown'})` };
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore
-      }
-    }
-  }
+  });
 }
 
-/** B-1534: the conduct injections in a whole session file (offset 0). NEVER throws. */
+/** B-1534: the conduct injections in a session file from offset 0. Bounded by `maxScanBytes` like
+ *  every read here; `harmony session injections` passes `UNBOUNDED_SCAN` to read the whole file. */
 export function countConductInjections(path: string, opts: MeasureSessionContextOptions = {}): SessionScanResult {
   return scanSessionSince(path, 0, opts);
 }

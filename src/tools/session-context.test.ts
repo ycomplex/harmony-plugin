@@ -9,6 +9,7 @@ import {
   measureSessionContextAtOrAfter,
   scanSessionSince,
   countConductInjections,
+  UNBOUNDED_SCAN,
 } from './session-context.js';
 
 const dirs: string[] = [];
@@ -329,5 +330,22 @@ describe('scanSessionSince (B-1534)', () => {
 
   it('a missing file is unreadable', () => {
     expect(scanSessionSince('/nonexistent/b1534.jsonl', 0)).toEqual({ status: 'unreadable', reason: 'missing-file' });
+  });
+
+  it('a bounded read stops at maxScanBytes (scan-bound); an unbounded read counts the whole file', () => {
+    const pad = Array.from({ length: 40 }, () => ({ type: 'assistant', message: { content: 'y'.repeat(200) } }));
+    const p = file([...pad, inj(), compact]);
+    const opts = { maxScanBytes: 2048, chunkBytes: 256 };
+    expect(statSync(p).size).toBeGreaterThan(4 * opts.maxScanBytes);
+    expect(scanSessionSince(p, 0, opts)).toEqual({ status: 'unreadable', reason: 'scan-bound' });
+    expect(countConductInjections(p, opts)).toEqual({ status: 'unreadable', reason: 'scan-bound' });
+    const whole = { maxScanBytes: UNBOUNDED_SCAN, chunkBytes: 256 };
+    expect(scanSessionSince(p, 0, whole)).toMatchObject({ status: 'ok', injections: 1, compactedAfterInjection: true });
+    expect(countConductInjections(p, whole)).toMatchObject({ status: 'ok', injections: 1, compactedAfterInjection: true });
+  });
+
+  it('an offset past the end of the file is unreadable', () => {
+    const p = file([inj()]);
+    expect(scanSessionSince(p, statSync(p).size + 10)).toEqual({ status: 'unreadable', reason: 'offset-past-end' });
   });
 });

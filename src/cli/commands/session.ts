@@ -18,7 +18,8 @@ import { getResumeCeilingFromEnv } from '../../config/run-config.js';
 import {
   measureSessionContext,
   measureSessionContextAtOrAfter,
-  scanSessionSince,
+  countConductInjections,
+  UNBOUNDED_SCAN,
   type SessionContextResult,
 } from '../../tools/session-context.js';
 import { addComment } from '../../tools/comments.js';
@@ -223,7 +224,8 @@ export function registerSessionCommands(program: Command): void {
     .action((file: string) => {
       let line: string;
       try {
-        const r = scanSessionSince(file, 0);
+        // The whole file, with no byte bound: a read-only count must not stop at 64 MiB.
+        const r = countConductInjections(file, { maxScanBytes: UNBOUNDED_SCAN });
         line =
           r.status === 'ok'
             ? `injections=${r.injections} compacted_after_injection=${r.compactedAfterInjection}`
