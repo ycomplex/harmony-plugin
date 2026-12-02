@@ -340,10 +340,6 @@ Repeat the following until a **TERMINAL** or **PAUSE** condition is reached (see
    `prior_answers` echo are refused), and never concludes one before a human answered it. If THIS leg
    is the one that exposes a credential, follow the **Incident protocol** below.
 
-1a-ii. **On every pickup, handle an unconsumed `pending_remark` (B-1536).** If the row carries one, handle it
-   under §4c's *Accept-with-remark* rules (which stay in this file): the resolution itself has already been
-   applied; then interpret the remark, comment, and `consume_accept_remark` after the apply.
-
 1b. **On the FIRST pickup of a run, consume any side effect a resolution left outstanding (B-747 — the
    leg-start consume).** §4c's consume branches only exist *inside a live watch's poll-exit*. A conductor leg
    exits at its pause, the human resolves in the browser with nothing watching, and the conductor fires a
@@ -544,6 +540,14 @@ Repeat the following until a **TERMINAL** or **PAUSE** condition is reached (see
    *(This step is plumbing, not a gate, exactly like 1b/1c: it decides nothing a human didn't already decide
    via `run_config.model` — it only enforces that decision lands on the right leg. It composes no brief and
    needs no pause of its own, EXCEPT on a switch refusal, which is a genuine park with an authored reason.)*
+
+1e. **On every pickup, after 1b and 1c, handle an unconsumed `pending_remark` (B-1536).** For a leg that picks
+   up after the accept, 1b and 1c are the "normal consume for the resolution itself" (the role poll-exit cases
+   1 and 5 play in an interactive watch, whose text lives in `skills/harmony-shared/conduct-interactive.md`).
+   Once they have completed, interpret the remark by weight under §4c's *Accept-with-remark* rules (which stay
+   in this file), comment, and `consume_accept_remark` after the apply. If 1c did not complete in this leg
+   (`payload-unrecognized`, or a consume that threw), do not interpret or consume the remark in this leg — it
+   stays pending for the leg that completes the consume.
 
 2. **If the ticket is already awaiting a human decision → handle per mode.** First check the reason:
 

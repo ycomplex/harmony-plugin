@@ -77,13 +77,22 @@ describe('harmony-conduct keeps its costly rules inline (B-1536)', () => {
     expect(body).toMatch(/Never write a client's, adopter's or pilot's name, organisation or repository/);
   });
 
-  it('triggers accept-with-remark handling on every pickup, in the loop step 1 area', () => {
-    const trigger = body.indexOf('1a-ii. **On every pickup, handle an unconsumed `pending_remark`');
+  it('triggers accept-with-remark handling on every pickup, after the 1b/1c consume', () => {
+    const trigger = body.indexOf(
+      '1e. **On every pickup, after 1b and 1c, handle an unconsumed `pending_remark`',
+    );
     const loop = body.indexOf('### 2. The loop');
-    const step1b = body.indexOf('1b. **On the FIRST pickup of a run');
+    const step1c = body.indexOf('1c. **On EVERY leg pickup');
+    const step2 = body.indexOf('2. **If the ticket is already awaiting a human decision');
     expect(trigger).toBeGreaterThan(loop);
-    expect(trigger).toBeLessThan(step1b);
-    expect(body.slice(trigger, step1b)).toContain('`consume_accept_remark` after the apply');
+    expect(step1c).toBeGreaterThan(-1);
+    expect(trigger).toBeGreaterThan(step1c);
+    expect(trigger).toBeLessThan(step2);
+    const text = body.slice(trigger, step2);
+    expect(text).toContain('1b');
+    expect(text).toContain('1c');
+    expect(text).toContain('`consume_accept_remark` after the apply');
+    expect(text).toContain('payload-unrecognized');
   });
 
   it('keeps the §0 and §1 headings the resumed-leg continuation prompt names (B-1534)', () => {
