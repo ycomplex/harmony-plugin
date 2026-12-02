@@ -244,7 +244,7 @@ Rounds follow the engine contract (≤5 questions, stakes-split — a load-beari
   the evidence and asks for confirmation/correction (*"the record says X — confirm?"*) rather than
   eliciting a fresh decision (*"what should X be?"*) — the `context_line` and each question's phrasing
   both carry this, not just an internal note the human never sees.
-- **In a conducted session:** return control to the conduct loop — it arms the §4c watch and re-invokes
+- **In a conducted session:** return control to the conduct loop — it arms the `skills/harmony-shared/conduct-interactive.md` §4c watch and re-invokes
   this skill when the poll classifies **`answers-landed`** (a web submit) or the human answers in the
   terminal. Never leave a filed round without an armed watch in a conducted run.
 - **In a direct terminal session:** render the round as prose — the SAME anatomy as the web surface

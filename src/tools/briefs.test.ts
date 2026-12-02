@@ -5049,7 +5049,7 @@ describe('reshapeBrief (B-896)', () => {
   // The write payload is pinned above. This pins the OTHER half: the keys `submit_brief_command`
   // derives from those params are exactly the keys the consume side reads. The RPC builds the marker
   // server-side as jsonb_build_object('command', _command, 'detail', _detail), so `_command`/`_detail`
-  // surface as `command`/`detail` — the shape harmony-conduct §4c case 2 switches on, and the shape
+  // surface as `command`/`detail` — the shape harmony-shared/conduct-interactive.md §4c case 2 switches on, and the shape
   // B-843's compose_brief_revision path then consumes by starting its successor row at the NULL
   // default. Without this pin, a rename on either side would pass every other test in this file.
   it('writes a marker whose consumed shape is exactly what fetchPendingResolution reads (round trip)', async () => {

@@ -32943,7 +32943,7 @@ var EXIT = {
   // could not run (no token / unrecoverable error)
   // B-691: armed against a non-pause — the ball was never with the human, so this watch can never
   // fire. Distinct from `timeout` because the conductor's response differs: timeout degrades to
-  // persist-and-resume, this files a worker-question elicitation round (harmony-conduct §4c/§4e).
+  // persist-and-resume, this files a worker-question elicitation round (harmony-shared/conduct-interactive.md §4c, harmony-conduct §4e).
   unwatchable: 3
 };
 async function main() {
